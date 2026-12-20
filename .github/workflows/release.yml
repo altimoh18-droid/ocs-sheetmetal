@@ -5,9 +5,16 @@ name: release
 # Plugin Manager picks the asset matching the user's system and installs it.
 # Publishing a release on GitHub (for example from the website, with a new
 # tag such as v0.1.0) starts the build; one trigger, so it runs once.
+# "Run workflow" (workflow_dispatch) rebuilds an existing release's assets
+# from its tag, for example after a workflow fix.
 on:
   release:
     types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to build and upload to (e.g. V0.1.0)
+        required: true
 
 permissions:
   contents: write
@@ -30,6 +37,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name || inputs.tag }}
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --locked
       - run: cargo build --release --locked
@@ -42,14 +51,31 @@ jobs:
           mkdir -p dist
           cp target/release/*."$EXT" "dist/$ASSET"
           acadrust_source=$(grep -E -A3 '^name = "(acadrust|opencadcodec)"' Cargo.lock | grep '^source' | head -1 | sed 's/^source = "//;s/"$//')
-          wire_schema=$(sed -n 's/.*"wire_schema":"\([^"]*\)".*/\1/p' target/release/build/ocs_plugin_api-*/out/version_info.json | head -1)
+          # Newer Cargo versions changed the build-script output layout, so
+          # find ocs_plugin_api's version_info.json instead of fixing a path.
+          info=$(find target -type f -name version_info.json -path '*ocs_plugin_api*' | grep -v '/debug/' | head -1 || true)
+          if [ -z "$info" ]; then
+            echo "::error::ocs_plugin_api version_info.json not found under target/"
+            find target -name version_info.json
+            exit 1
+          fi
+          echo "Using $info"
+          wire_schema=$(sed -n 's/.*"wire_schema":"\([^"]*\)".*/\1/p' "$info" | head -1)
+          if [ -z "$wire_schema" ] || [ -z "$acadrust_source" ]; then
+            echo "::error::wire_schema or acadrust_source is empty"
+            exit 1
+          fi
           sed \
             -e "s|__RUSTC_VERSION__|$(rustc --version)|" \
             -e "s|__ACADRUST_SOURCE__|$acadrust_source|" \
             -e "s|__WIRE_SCHEMA__|$wire_schema|" \
             plugin.toml > dist/plugin.toml
+      - name: Show plugin.toml
+        shell: bash
+        run: cat dist/plugin.toml
       - uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ github.event.release.tag_name || inputs.tag }}
           files: |
             dist/${{ matrix.asset }}
             dist/plugin.toml
