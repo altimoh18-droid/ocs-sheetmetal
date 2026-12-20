@@ -1,0 +1,793 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! The plugin's dialogs and interactive commands.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+use ocs_plugin_api::dialog::{
+    DialogActionResponse, DialogControl, DialogDef, DialogEvent, DialogResponse, DialogRow,
+    DialogValue, TextStyle,
+};
+use ocs_plugin_api::host::{CommandStep, Handle, InteractiveCommand, PreviewWire};
+
+use crate::bend::fold;
+use crate::draw;
+use crate::profile::{develop, FlatPattern, Reference, Vertex};
+use crate::settings::{self, Settings, METHODS, M_ALLOWANCE, M_DEDUCTION, M_KFACTOR, M_TABLE};
+use crate::table::short;
+
+/// The entity picked for SM_FLAT, handed from the pick to the next dispatch.
+pub static PENDING_PROFILE: Mutex<Option<Handle>> = Mutex::new(None);
+
+// ── Controls ────────────────────────────────────────────────────────────────
+
+fn number(id: &str, label: &str, value: f64, min: Option<f64>, step: f64) -> DialogControl {
+    DialogControl::Number {
+        id: id.into(),
+        label: label.into(),
+        default: if value.is_finite() { value } else { 0.0 },
+        min,
+        max: None,
+        step: Some(step),
+    }
+}
+
+fn heading(text: &str) -> DialogRow {
+    DialogRow::single(DialogControl::StyledText {
+        text: text.into(),
+        style: TextStyle::Heading,
+        align_h: None,
+    })
+}
+
+fn label(id: &str, text: String) -> DialogRow {
+    DialogRow::single(DialogControl::Label {
+        id: id.into(),
+        text,
+        align_h: None,
+    })
+}
+
+/// The sheet's rows: how bends are worked out, thickness and radius.
+fn sheet_rows(s: &Settings) -> Vec<DialogRow> {
+    vec![
+        heading("Sheet"),
+        DialogRow::single(DialogControl::Choice {
+            id: "method".into(),
+            label: "Material / bend method".into(),
+            options: METHODS.iter().map(|m| m.to_string()).collect(),
+            default_index: s.method,
+        }),
+        DialogRow::single(number(
+            "thickness",
+            "Thickness (mm)",
+            s.thickness,
+            Some(0.0),
+            0.1,
+        )),
+        DialogRow::single(number(
+            "radius",
+            "Inside bend radius (mm)",
+            s.radius,
+            Some(0.0),
+            0.5,
+        )),
+        DialogRow::single(number("k", "K-factor (0 to 1)", s.k, Some(0.0), 0.01)),
+        DialogRow::single(number(
+            "measured",
+            "Measured value for a 90° bend (mm)",
+            s.measured,
+            Some(0.0),
+            0.01,
+        )),
+        DialogRow::single(DialogControl::FilePicker {
+            id: "table".into(),
+            label: "Bend table file".into(),
+            default_path: s.table_path.clone(),
+            filter_name: "Bend table (CSV)".into(),
+            extensions: vec!["csv".into(), "txt".into()],
+            save: false,
+        }),
+    ]
+}
+
+/// Which of the method's own fields are on.
+fn method_fields(method: usize) -> [(&'static str, bool); 3] {
+    [
+        ("k", method == M_KFACTOR),
+        ("measured", method == M_ALLOWANCE || method == M_DEDUCTION),
+        ("table", method == M_TABLE),
+    ]
+}
+
+fn with_sheet_extras(mut dialog: DialogDef, s: &Settings) -> DialogDef {
+    for (id, on) in method_fields(s.method) {
+        if !on {
+            dialog.disabled.push(id.into());
+        }
+    }
+    dialog
+        .placeholders
+        .insert("table".into(), "Choose a CSV file…".into());
+    let tips = [
+        (
+            "method",
+            "The DIN 6935 tables are starting values for air bending. For exact blanks, \
+             measure a test bend on your own press brake and use a measured value or your own \
+             table.",
+        ),
+        (
+            "radius",
+            "The inside radius of the bend. Air bending gives about the die opening ÷ 6 to ÷ 8.",
+        ),
+        (
+            "k",
+            "Where the neutral surface lies, as a share of the thickness from the inside. \
+             0.33 to 0.45 is usual for air bending.",
+        ),
+        (
+            "measured",
+            "From a test piece bent 90°: the bend allowance (developed length of the bend) or \
+             the bend deduction (sum of outside legs less the flat length).",
+        ),
+        (
+            "table",
+            "Columns: thickness, radius, angle and allowance or deduction. Use SM_TABLE to \
+             write a table to start from.",
+        ),
+    ];
+    for (id, tip) in tips {
+        dialog.tooltips.insert(id.into(), tip.into());
+    }
+    dialog
+}
+
+/// The values of a dialog with grouped fields flattened, the event's own
+/// value on top (it may be newer than the snapshot).
+fn values_of(event: &DialogEvent) -> HashMap<String, DialogValue> {
+    fn flatten(into: &mut HashMap<String, DialogValue>, map: &HashMap<String, DialogValue>) {
+        for (k, v) in map {
+            match v {
+                DialogValue::Fields(inner) => flatten(into, inner),
+                other => {
+                    into.insert(k.clone(), other.clone());
+                }
+            }
+        }
+    }
+    let mut out = HashMap::new();
+    flatten(&mut out, &event.current_values);
+    if let Some(v) = &event.value {
+        if !event.control_id.is_empty() && !matches!(v, DialogValue::Fields(_)) {
+            out.insert(event.control_id.clone(), v.clone());
+        }
+    }
+    out
+}
+
+fn text(value: String) -> DialogValue {
+    DialogValue::Text(value)
+}
+
+fn enabled_updates(s: &Settings, out: &mut HashMap<String, DialogValue>) {
+    for (id, on) in method_fields(s.method) {
+        out.insert(id.into(), DialogValue::Enabled(on));
+    }
+}
+
+/// Which number is unfinished, if one is.
+fn unfinished(s: &Settings, with_width: bool, with_angle: bool) -> Option<&'static str> {
+    if !s.thickness.is_finite() {
+        return Some("thickness");
+    }
+    if !s.radius.is_finite() {
+        return Some("inside radius");
+    }
+    if s.method == M_KFACTOR && !s.k.is_finite() {
+        return Some("K-factor");
+    }
+    if (s.method == M_ALLOWANCE || s.method == M_DEDUCTION) && !s.measured.is_finite() {
+        return Some("measured value");
+    }
+    if with_width && !s.width.is_finite() {
+        return Some("blank width");
+    }
+    if with_angle && !s.angle.is_finite() {
+        return Some("angle");
+    }
+    None
+}
+
+fn check(message: &str) -> String {
+    let mut m = message.to_string();
+    if let Some(first) = m.get(0..1) {
+        m.replace_range(0..1, &first.to_uppercase());
+    }
+    format!("⚠ {m}")
+}
+
+// ── Bend calculator ─────────────────────────────────────────────────────────
+
+const CALC_LABELS: [&str; 6] = ["r_ba", "r_bd", "r_ossb", "r_isb", "r_k", "r_note"];
+
+fn calc_results(s: &Settings) -> [String; 6] {
+    let blank = || String::from("—");
+    if let Some(what) = unfinished(s, false, true) {
+        return [
+            blank(),
+            blank(),
+            blank(),
+            blank(),
+            blank(),
+            check(&format!("enter the {what}")),
+        ];
+    }
+    let result = s
+        .method()
+        .and_then(|m| fold(&m, s.thickness, s.radius, s.bend_angle()));
+    match result {
+        Ok(f) => {
+            let none = "— (none from 180°)".to_string();
+            let mut note = format!(
+                "Bent {}° (included angle {}°), neutral radius {} mm.",
+                short(f.angle_deg),
+                short(180.0 - f.angle_deg),
+                short(f.neutral_radius())
+            );
+            if f.thickness > 0.0 && f.radius < f.thickness * 0.5 {
+                note.push_str(" A radius under half the thickness may crack the outside.");
+            }
+            [
+                format!("Bend allowance (BA): {} mm", short(f.allowance)),
+                format!(
+                    "Bend deduction (BD): {}",
+                    f.deduction
+                        .map(|d| format!("{} mm", short(d)))
+                        .unwrap_or(none.clone())
+                ),
+                format!(
+                    "Outside setback (OSSB): {}",
+                    f.outside_setback
+                        .map(|d| format!("{} mm", short(d)))
+                        .unwrap_or(none.clone())
+                ),
+                format!(
+                    "Inside setback (ISB): {}",
+                    f.inside_setback
+                        .map(|d| format!("{} mm", short(d)))
+                        .unwrap_or(none)
+                ),
+                format!("K-factor: {}", short(f.k_factor)),
+                note,
+            ]
+        }
+        Err(e) => [blank(), blank(), blank(), blank(), blank(), check(&e)],
+    }
+}
+
+pub fn calc_dialog(s: &Settings) -> DialogDef {
+    let results = calc_results(s);
+    let mut dialog = DialogDef::new("Sheet Metal: Bend Calculator")
+        .submit_label("Done")
+        .cancel_label("Close")
+        .width(460.0);
+    for row in sheet_rows(s) {
+        dialog = dialog.with_row(row);
+    }
+    dialog = dialog
+        .with_row(heading("Bend"))
+        .with_row(DialogRow::single(number(
+            "angle",
+            "Angle (°)",
+            s.angle,
+            Some(0.0),
+            1.0,
+        )))
+        .with_row(DialogRow::single(DialogControl::RadioGroup {
+            id: "angle_kind".into(),
+            label: "The angle is the".into(),
+            options: vec![
+                "Bend angle (90 = right angle)".into(),
+                "Included angle (opening between flanges)".into(),
+            ],
+            default_index: usize::from(s.included),
+            horizontal: false,
+        }))
+        .with_row(heading("Result"));
+    for (id, value) in CALC_LABELS.iter().zip(results) {
+        dialog = dialog.with_row(label(id, value));
+    }
+    with_sheet_extras(dialog, s)
+}
+
+/// SM_BENDCALC: the calculator, its figures following every change.
+pub struct BendCalc {
+    settings: Settings,
+    open: bool,
+}
+
+impl Default for BendCalc {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BendCalc {
+    pub fn new() -> Self {
+        BendCalc {
+            settings: settings::current(),
+            open: true,
+        }
+    }
+}
+
+impl InteractiveCommand for BendCalc {
+    fn prompt(&self) -> String {
+        "Bend calculator (Esc to close)".into()
+    }
+    fn on_point(&mut self, _pt: [f64; 3]) -> CommandStep {
+        CommandStep::NeedPoint
+    }
+    fn on_enter(&mut self) -> CommandStep {
+        CommandStep::Done
+    }
+    fn modal_dialog(&self) -> Option<DialogDef> {
+        self.open.then(|| calc_dialog(&self.settings))
+    }
+    fn on_dialog_action(&mut self, event: DialogEvent) -> DialogActionResponse {
+        self.settings.read(&values_of(&event));
+        let mut out = HashMap::new();
+        enabled_updates(&self.settings, &mut out);
+        for (id, value) in CALC_LABELS.iter().zip(calc_results(&self.settings)) {
+            out.insert(id.to_string(), text(value));
+        }
+        DialogActionResponse::UpdateValues(out)
+    }
+    fn on_dialog_response(&mut self, response: DialogResponse) -> CommandStep {
+        self.open = false;
+        if let DialogResponse::Submitted(values) = response {
+            self.settings.read(&values);
+            settings::remember(&self.settings);
+        }
+        CommandStep::Done
+    }
+}
+
+// ── Flat pattern ────────────────────────────────────────────────────────────
+
+/// The flat pattern of the settings, or the reason there is none.
+fn flat_of(vertices: &[Vertex], closed: bool, s: &Settings) -> Result<FlatPattern, String> {
+    if let Some(what) = unfinished(s, true, false) {
+        return Err(format!("enter the {what}"));
+    }
+    if s.width <= 0.0 {
+        return Err("the blank width must be more than 0 mm".into());
+    }
+    develop(vertices, closed, &s.sheet()?)
+}
+
+fn flat_results(vertices: &[Vertex], closed: bool, s: &Settings) -> (String, String) {
+    match flat_of(vertices, closed, s) {
+        Ok(flat) => {
+            let flanges: Vec<String> = flat.flanges.iter().map(|f| short(*f)).collect();
+            let bends = if flat.bends.is_empty() {
+                "No bends: the profile is straight.".to_string()
+            } else {
+                let list: Vec<String> = flat
+                    .bends
+                    .iter()
+                    .map(|b| {
+                        format!(
+                            "{} {}°",
+                            if b.up { "UP" } else { "DN" },
+                            short(b.fold.angle_deg)
+                        )
+                    })
+                    .collect();
+                let mut bas: Vec<String> =
+                    flat.bends.iter().map(|b| short(b.fold.allowance)).collect();
+                bas.dedup();
+                format!(
+                    "Flanges {} mm; bends {}; bend allowance {} mm.",
+                    flanges.join(" + "),
+                    list.join(", "),
+                    bas.join(" / ")
+                )
+            };
+            (
+                format!("Flat blank: {} × {} mm", short(flat.length), short(s.width)),
+                bends,
+            )
+        }
+        Err(e) => ("Flat blank: —".to_string(), check(&e)),
+    }
+}
+
+pub fn flat_dialog(vertices: &[Vertex], closed: bool, about: &str, s: &Settings) -> DialogDef {
+    let (length, detail) = flat_results(vertices, closed, s);
+    let mut dialog = DialogDef::new("Sheet Metal: Flat Pattern")
+        .submit_label("Place blank")
+        .cancel_label("Cancel")
+        .width(480.0)
+        .validate_on_submit(true)
+        .with_row(DialogRow::single(DialogControl::StyledText {
+            text: about.into(),
+            style: TextStyle::Muted,
+            align_h: None,
+        }))
+        .with_row(DialogRow::single(DialogControl::RadioGroup {
+            id: "reference".into(),
+            label: "The profile's lines follow the".into(),
+            options: Reference::ALL
+                .iter()
+                .map(|r| r.label().to_string())
+                .collect(),
+            default_index: Reference::ALL
+                .iter()
+                .position(|r| *r == s.reference)
+                .unwrap_or(0),
+            horizontal: false,
+        }));
+    for row in sheet_rows(s) {
+        dialog = dialog.with_row(row);
+    }
+    dialog = dialog
+        .with_row(heading("Blank"))
+        .with_row(DialogRow::single(number(
+            "width",
+            "Width: length of the bend lines (mm)",
+            s.width,
+            Some(0.0),
+            1.0,
+        )))
+        .with_row(DialogRow::new(vec![
+            DialogControl::Checkbox {
+                id: "notes".into(),
+                label: "Bend notes".into(),
+                default: s.notes,
+            },
+            DialogControl::Checkbox {
+                id: "tangents".into(),
+                label: "Bend zone lines".into(),
+                default: s.tangents,
+            },
+        ]))
+        .with_row(heading("Result"))
+        .with_row(label("r_flat", length))
+        .with_row(label("r_detail", detail));
+    dialog.tooltips.insert(
+        "reference".into(),
+        "Outside: the polyline is drawn to the outside of each bend (outside dimensions). \
+         Sharp corners use the inside radius above; arcs in the polyline keep their own radius."
+            .into(),
+    );
+    dialog.tooltips.insert(
+        "tangents".into(),
+        "Lines where each bend zone starts and ends, on layer BEND_TANGENT.".into(),
+    );
+    with_sheet_extras(dialog, s)
+}
+
+#[derive(PartialEq)]
+enum Stage {
+    Dialog,
+    Place,
+}
+
+/// SM_FLAT after the profile is known: the options with a live flat length,
+/// then the blank follows the cursor until it is placed.
+pub struct FlatCommand {
+    vertices: Vec<Vertex>,
+    closed: bool,
+    about: String,
+    settings: Settings,
+    stage: Stage,
+    flat: Option<FlatPattern>,
+}
+
+impl FlatCommand {
+    pub fn new(vertices: Vec<Vertex>, closed: bool, about: String) -> Self {
+        FlatCommand {
+            vertices,
+            closed,
+            about,
+            settings: settings::current(),
+            stage: Stage::Dialog,
+            flat: None,
+        }
+    }
+
+    fn options(&self) -> draw::Options {
+        draw::Options {
+            width: self.settings.width,
+            notes: self.settings.notes,
+            tangents: self.settings.tangents,
+            sheet: format!(
+                "{} ({} dims)",
+                self.settings.describe(),
+                self.settings.reference.key()
+            ),
+        }
+    }
+}
+
+impl InteractiveCommand for FlatCommand {
+    fn prompt(&self) -> String {
+        match self.stage {
+            Stage::Dialog => "Flat pattern options".into(),
+            Stage::Place => "Pick the lower-left corner of the blank".into(),
+        }
+    }
+    fn modal_dialog(&self) -> Option<DialogDef> {
+        (self.stage == Stage::Dialog)
+            .then(|| flat_dialog(&self.vertices, self.closed, &self.about, &self.settings))
+    }
+    fn on_dialog_action(&mut self, event: DialogEvent) -> DialogActionResponse {
+        self.settings.read(&values_of(&event));
+        let is_submit = event.action == "submit";
+        match flat_of(&self.vertices, self.closed, &self.settings) {
+            Ok(_) if is_submit => DialogActionResponse::Submit,
+            _ => {
+                let (length, detail) = flat_results(&self.vertices, self.closed, &self.settings);
+                let mut out = HashMap::new();
+                enabled_updates(&self.settings, &mut out);
+                out.insert("r_flat".into(), text(length));
+                out.insert("r_detail".into(), text(detail));
+                DialogActionResponse::UpdateValues(out)
+            }
+        }
+    }
+    fn on_dialog_response(&mut self, response: DialogResponse) -> CommandStep {
+        match response {
+            DialogResponse::Submitted(values) => {
+                self.settings.read(&values);
+                match flat_of(&self.vertices, self.closed, &self.settings) {
+                    Ok(flat) => {
+                        settings::remember(&self.settings);
+                        self.flat = Some(flat);
+                        self.stage = Stage::Place;
+                        CommandStep::NeedPoint
+                    }
+                    Err(_) => CommandStep::Cancel,
+                }
+            }
+            DialogResponse::Cancelled => CommandStep::Cancel,
+        }
+    }
+    fn on_cursor_move(&mut self, pt: [f64; 3]) -> Vec<PreviewWire> {
+        match (&self.stage, &self.flat) {
+            (Stage::Place, Some(flat)) => draw::preview(flat, pt, self.settings.width),
+            _ => Vec::new(),
+        }
+    }
+    fn on_point(&mut self, pt: [f64; 3]) -> CommandStep {
+        match (&self.stage, &self.flat) {
+            (Stage::Place, Some(flat)) => {
+                CommandStep::CommitManyAndEnd(draw::blank(flat, pt, &self.options()))
+            }
+            _ => CommandStep::NeedPoint,
+        }
+    }
+    fn on_enter(&mut self) -> CommandStep {
+        CommandStep::Cancel
+    }
+}
+
+/// SM_FLAT with nothing selected: pick the profile, then run SM_FLAT again.
+pub struct PickProfile;
+
+impl InteractiveCommand for PickProfile {
+    fn prompt(&self) -> String {
+        "Select the part's side profile (a polyline or a line)".into()
+    }
+    fn needs_object_pick(&self) -> bool {
+        true
+    }
+    fn on_object_pick(&mut self, handle: Handle, _pt: [f64; 3]) -> CommandStep {
+        *PENDING_PROFILE.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+        CommandStep::Dispatch("SM_FLAT".into())
+    }
+    fn on_point(&mut self, _pt: [f64; 3]) -> CommandStep {
+        CommandStep::NeedPoint
+    }
+}
+
+// ── Settings ────────────────────────────────────────────────────────────────
+
+pub fn settings_dialog(s: &Settings) -> DialogDef {
+    let mut dialog = DialogDef::new("Sheet Metal: Settings")
+        .submit_label("Save")
+        .width(460.0);
+    for row in sheet_rows(s) {
+        dialog = dialog.with_row(row);
+    }
+    dialog = dialog
+        .with_row(heading("Flat patterns"))
+        .with_row(DialogRow::single(DialogControl::RadioGroup {
+            id: "reference".into(),
+            label: "Profiles are drawn to the".into(),
+            options: Reference::ALL
+                .iter()
+                .map(|r| r.label().to_string())
+                .collect(),
+            default_index: Reference::ALL
+                .iter()
+                .position(|r| *r == s.reference)
+                .unwrap_or(0),
+            horizontal: false,
+        }))
+        .with_row(DialogRow::single(number(
+            "width",
+            "Blank width (mm)",
+            s.width,
+            Some(0.0),
+            1.0,
+        )))
+        .with_row(DialogRow::new(vec![
+            DialogControl::Checkbox {
+                id: "notes".into(),
+                label: "Bend notes".into(),
+                default: s.notes,
+            },
+            DialogControl::Checkbox {
+                id: "tangents".into(),
+                label: "Bend zone lines".into(),
+                default: s.tangents,
+            },
+        ]));
+    // A plain dialog gets no change events, so every field stays editable.
+    let mut dialog = with_sheet_extras(dialog, s);
+    dialog.disabled.clear();
+    dialog
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::profile::profile_from_legs;
+    use ocs_plugin_api::host::EntityType;
+
+    fn event(id: &str, action: &str, value: DialogValue) -> DialogEvent {
+        DialogEvent {
+            control_id: id.into(),
+            action: action.into(),
+            value: Some(value),
+            current_values: HashMap::new(),
+        }
+    }
+
+    fn label_text(r: &DialogActionResponse, id: &str) -> String {
+        match r {
+            DialogActionResponse::UpdateValues(v) => match v.get(id) {
+                Some(DialogValue::Text(t)) => t.clone(),
+                other => panic!("{id}: {other:?}"),
+            },
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn command() -> FlatCommand {
+        let p = profile_from_legs(&[50.0, 100.0, 50.0], &[90.0, 90.0]).unwrap();
+        let mut c = FlatCommand::new(p, false, "test".into());
+        c.settings = Settings {
+            method: M_KFACTOR,
+            k: 0.33,
+            thickness: 2.0,
+            radius: 2.0,
+            width: 300.0,
+            ..Settings::default()
+        };
+        c
+    }
+
+    #[test]
+    fn the_flat_command_runs_from_dialog_to_blank() {
+        let mut c = command();
+        let dialog = c.modal_dialog().expect("the options open first");
+        assert!(dialog.validate_on_submit);
+        // Live: the flat length follows the thickness.
+        let r = c.on_dialog_action(event("thickness", "change", DialogValue::Number(1.5)));
+        let t = label_text(&r, "r_flat");
+        assert!(
+            t.starts_with("Flat blank: ") && t.ends_with("× 300 mm"),
+            "{t}"
+        );
+        // An unfinished number is named, not a crash.
+        let r = c.on_dialog_action(event("radius", "change", DialogValue::Text("".into())));
+        assert!(label_text(&r, "r_detail").contains("inside radius"));
+        c.on_dialog_action(event("radius", "change", DialogValue::Number(2.0)));
+        c.on_dialog_action(event("thickness", "change", DialogValue::Number(2.0)));
+        // OK validates, then the response moves on to placing.
+        let ok = c.on_dialog_action(event("accept", "submit", DialogValue::Bool(true)));
+        assert_eq!(ok, DialogActionResponse::Submit);
+        let step = c.on_dialog_response(DialogResponse::Submitted(HashMap::new()));
+        assert!(matches!(step, CommandStep::NeedPoint));
+        assert!(c.modal_dialog().is_none());
+        assert_eq!(c.on_cursor_move([10.0, 20.0, 0.0]).len(), 3);
+        let CommandStep::CommitManyAndEnd(entities) = c.on_point([10.0, 20.0, 0.0]) else {
+            panic!("the blank is committed");
+        };
+        let layers: Vec<&str> = entities
+            .iter()
+            .map(|e| match e {
+                EntityType::LwPolyline(p) => p.common.layer.as_str(),
+                EntityType::Line(l) => l.common.layer.as_str(),
+                EntityType::Text(t) => t.common.layer.as_str(),
+                _ => "?",
+            })
+            .collect();
+        assert_eq!(
+            layers,
+            [
+                "CUT_OUTER",
+                "BEND_UP",
+                "BEND_UP",
+                "BEND_NOTES",
+                "BEND_NOTES",
+                "BEND_NOTES"
+            ]
+        );
+        let EntityType::LwPolyline(outline) = &entities[0] else {
+            unreachable!()
+        };
+        let far = outline.vertices[2].location;
+        let length = 184.0 + 2.0 * std::f64::consts::FRAC_PI_2 * 2.66;
+        assert!((far.x - (10.0 + length)).abs() < 1e-9 && (far.y - 320.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_bad_profile_keeps_the_dialog_open_with_the_reason() {
+        let p = profile_from_legs(&[3.0, 50.0], &[90.0]).unwrap();
+        let mut c = FlatCommand::new(p, false, "test".into());
+        c.settings.method = M_KFACTOR;
+        let r = c.on_dialog_action(event("accept", "submit", DialogValue::Bool(true)));
+        assert!(label_text(&r, "r_detail").contains("too short"));
+    }
+
+    #[test]
+    fn the_calculator_answers_as_you_type() {
+        let mut c = BendCalc {
+            settings: Settings {
+                method: M_KFACTOR,
+                k: 0.33,
+                ..Settings::default()
+            },
+            open: true,
+        };
+        assert!(c.modal_dialog().is_some());
+        let r = c.on_dialog_action(event("angle", "change", DialogValue::Number(90.0)));
+        assert_eq!(label_text(&r, "r_ba"), "Bend allowance (BA): 4.178 mm");
+        assert_eq!(label_text(&r, "r_bd"), "Bend deduction (BD): 3.822 mm");
+        // Included 135° is a 45° bend.
+        let r = c.on_dialog_action(event(
+            "angle_kind",
+            "change",
+            DialogValue::Choice {
+                index: 1,
+                text: String::new(),
+            },
+        ));
+        let r = match r {
+            DialogActionResponse::UpdateValues(_) => {
+                c.on_dialog_action(event("angle", "change", DialogValue::Number(135.0)))
+            }
+            other => other,
+        };
+        assert!(label_text(&r, "r_note").starts_with("Bent 45°"));
+        // Switching the method turns its field on.
+        let r = c.on_dialog_action(event(
+            "method",
+            "change",
+            DialogValue::Choice {
+                index: M_TABLE,
+                text: String::new(),
+            },
+        ));
+        let DialogActionResponse::UpdateValues(v) = &r else {
+            unreachable!()
+        };
+        assert_eq!(v.get("table"), Some(&DialogValue::Enabled(true)));
+        assert_eq!(v.get("k"), Some(&DialogValue::Enabled(false)));
+        assert!(label_text(&r, "r_note").contains("CSV"));
+    }
+}

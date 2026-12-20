@@ -1,0 +1,22 @@
+[package]
+name = "ocs-sheetmetal"
+version = "0.1.0"
+edition = "2021"
+description = "Sheet metal tools for Open CAD Studio: bend allowance, bend tables and flat patterns."
+license = "GPL-3.0-only"
+repository = "https://github.com/altimoh18-droid/ocs-sheetmetal"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+ocs_plugin_api = { git = "https://github.com/HakanSeven12/OpenCADStudio", rev = "286c4ecd8", features = ["host"] }
+serde_json = "1"
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

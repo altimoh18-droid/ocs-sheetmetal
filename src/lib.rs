@@ -1,0 +1,481 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Sheet metal tools for Open CAD Studio.
+//!
+//! - `SM_FLAT`: the flat blank of a press-brake part from its side profile,
+//!   with bend lines (up/down) and notes on their own layers.
+//! - `SM_BENDCALC`: bend allowance, deduction, setbacks and K-factor of one
+//!   bend, updating as you type.
+//! - `SM_TABLE`: writes the active bend table to a CSV file to edit with your
+//!   own measured values.
+//! - `SM_SETTINGS`: material, thickness, radius and how bends are worked out.
+//!
+//! The bend table maths and the shipped DIN 6935 tables are ported from
+//! MitCad (MIT License); see `table.rs` and `LICENSES/MIT-MitCad.txt`.
+
+pub mod bend;
+pub mod draw;
+pub mod profile;
+pub mod settings;
+pub mod table;
+pub mod ui;
+
+use ocs_plugin_api::dialog::{DialogControl, DialogDef, DialogResponse, DialogRow, DialogValue};
+use ocs_plugin_api::host::acadrust::entities::EntityType as Entity;
+use ocs_plugin_api::host::{BuiltinPlugin, Handle, HostApi, PluginTool};
+use ocs_plugin_api::manifest::{ApiVersion, PluginManifest};
+use ocs_plugin_api::ribbon::{CadModule, IconKind, ModuleEvent, RibbonGroup, RibbonItem, ToolDef};
+
+use crate::bend::{fold, Method};
+use crate::profile::{develop, profile_from_legs, Reference, Sheet, Vertex};
+use crate::table::{short, write_csv};
+
+// Keep in sync with `plugin.toml`.
+static MANIFEST: PluginManifest = PluginManifest {
+    id: "opencad.sheetmetal",
+    name: "Sheet Metal",
+    version: env!("CARGO_PKG_VERSION"),
+    description: "Flat patterns, bend allowance and bend tables for press-brake parts.",
+    api_version: ApiVersion::CURRENT,
+    ribbon_order: 60,
+    xdata_apps: &[],
+    command_prefixes: &["SM_"],
+};
+
+struct SheetMetalTab;
+
+fn tool(id: &'static str, label: &'static str, icon: &'static [u8]) -> ToolDef {
+    ToolDef {
+        id,
+        label,
+        icon: IconKind::Svg(icon),
+        event: ModuleEvent::Command(id.to_string()),
+    }
+}
+
+impl CadModule for SheetMetalTab {
+    fn id(&self) -> &'static str {
+        "sheetmetal"
+    }
+    fn title(&self) -> &'static str {
+        "Sheet Metal"
+    }
+    fn ribbon_groups(&self) -> &[RibbonGroup] {
+        static GROUPS: std::sync::OnceLock<Vec<RibbonGroup>> = std::sync::OnceLock::new();
+        GROUPS.get_or_init(|| {
+            vec![
+                RibbonGroup {
+                    title: "Flat Pattern",
+                    tools: vec![RibbonItem::LargeTool(tool(
+                        "SM_FLAT",
+                        "Flat Blank",
+                        include_bytes!("../assets/flat.svg"),
+                    ))],
+                },
+                RibbonGroup {
+                    title: "Bends",
+                    tools: vec![
+                        RibbonItem::LargeTool(tool(
+                            "SM_BENDCALC",
+                            "Bend Calculator",
+                            include_bytes!("../assets/calc.svg"),
+                        )),
+                        RibbonItem::LabeledTool(tool(
+                            "SM_TABLE",
+                            "Bend Table",
+                            include_bytes!("../assets/table.svg"),
+                        )),
+                    ],
+                },
+                RibbonGroup {
+                    title: "Setup",
+                    tools: vec![RibbonItem::LargeTool(tool(
+                        "SM_SETTINGS",
+                        "Sheet Settings",
+                        include_bytes!("../assets/settings.svg"),
+                    ))],
+                },
+            ]
+        })
+    }
+}
+
+/// A picked entity as a profile: its vertices, whether it is closed and a
+/// line describing it. Polylines drawn upside down (normal along -Z) are
+/// mirrored so left and right turns read as seen from above.
+fn profile_of(entity: &Entity) -> Result<(Vec<Vertex>, bool, String), String> {
+    match entity {
+        Entity::LwPolyline(p) => {
+            let flip = p.normal.z < 0.0;
+            let vertices = p
+                .vertices
+                .iter()
+                .map(|v| Vertex {
+                    x: if flip { -v.location.x } else { v.location.x },
+                    y: v.location.y,
+                    bulge: if flip { -v.bulge } else { v.bulge },
+                })
+                .collect();
+            Ok((vertices, p.is_closed, "polyline".into()))
+        }
+        Entity::Polyline2D(p) => {
+            let flip = p.normal.z < 0.0;
+            let vertices = p
+                .vertices
+                .iter()
+                .map(|v| Vertex {
+                    x: if flip { -v.location.x } else { v.location.x },
+                    y: v.location.y,
+                    bulge: if flip { -v.bulge } else { v.bulge },
+                })
+                .collect();
+            Ok((vertices, p.flags.is_closed(), "polyline".into()))
+        }
+        Entity::Line(l) => Ok((
+            vec![
+                Vertex::line(l.start.x, l.start.y),
+                Vertex::line(l.end.x, l.end.y),
+            ],
+            false,
+            "line".into(),
+        )),
+        _ => Err(
+            "pick the part's side profile drawn as one polyline. Lines and arcs drawn \
+                  separately can be joined into one with JOIN (or PEDIT, Join)"
+                .into(),
+        ),
+    }
+}
+
+fn read_entity(host: &dyn HostApi, handle: Handle) -> Option<Entity> {
+    host.entities_batch(&[handle])
+        .ok()
+        .and_then(|mut v| v.pop().flatten())
+}
+
+fn flat_command(host: &mut dyn HostApi) {
+    let pending = ui::PENDING_PROFILE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    let handle = match pending {
+        Some(h) => h,
+        None => {
+            let selection = host.selection();
+            match selection.len() {
+                0 => {
+                    host.start_interactive(Box::new(ui::PickProfile));
+                    return;
+                }
+                1 => selection[0],
+                n => {
+                    host.push_error(&format!(
+                        "Sheet Metal: {n} objects are selected; select only the part's side \
+                         profile, or nothing and pick it"
+                    ));
+                    return;
+                }
+            }
+        }
+    };
+    let Some(entity) = read_entity(host, handle) else {
+        host.push_error("Sheet Metal: the picked object could not be read; pick it again");
+        return;
+    };
+    let (vertices, closed, kind) = match profile_of(&entity) {
+        Ok(p) => p,
+        Err(e) => {
+            host.push_error(&format!("Sheet Metal: {e}"));
+            return;
+        }
+    };
+    for layer in draw::layers() {
+        let _ = host.add_layer(layer);
+    }
+    let segments = vertices.len().saturating_sub(1);
+    let about = format!(
+        "Profile: a {kind} of {segments} segment{}. Sharp corners take the inside radius below; \
+         arcs keep their own.",
+        if segments == 1 { "" } else { "s" }
+    );
+    host.start_interactive(Box::new(ui::FlatCommand::new(vertices, closed, about)));
+}
+
+fn settings_command(host: &mut dyn HostApi) {
+    let mut s = settings::current();
+    match host.show_dialog(ui::settings_dialog(&s)) {
+        DialogResponse::Submitted(values) => {
+            s.read(&values);
+            match s.sheet() {
+                Ok(sheet) => match fold(&sheet.method, sheet.thickness, sheet.radius, 90.0) {
+                    Ok(f) => {
+                        settings::remember(&s);
+                        host.push_info(&format!(
+                            "Sheet Metal: {}. A 90° bend: BA {} mm, BD {} mm, K {}.",
+                            s.describe(),
+                            short(f.allowance),
+                            f.deduction.map(short).unwrap_or_default(),
+                            short(f.k_factor)
+                        ));
+                    }
+                    Err(e) => host.push_error(&format!("Sheet Metal: not saved: {e}")),
+                },
+                Err(e) => host.push_error(&format!("Sheet Metal: not saved: {e}")),
+            }
+        }
+        DialogResponse::Cancelled => {}
+    }
+}
+
+fn table_command(host: &mut dyn HostApi) {
+    let s = settings::current();
+    let method = match s.method() {
+        Ok(m) => m,
+        Err(e) => {
+            host.push_error(&format!("Sheet Metal: {e}"));
+            return;
+        }
+    };
+    let Method::Table { name, values, rows } = method else {
+        host.push_error(
+            "Sheet Metal: the sheet settings use a single K-factor or measured value, not a \
+             table. Choose a material table in SM_SETTINGS to write it out and edit it.",
+        );
+        return;
+    };
+    let file = format!("{}.csv", name.to_lowercase().replace([' ', '(', ')'], "_"));
+    let dialog = DialogDef::new("Sheet Metal: Save Bend Table")
+        .submit_label("Save")
+        .with_row(DialogRow::single(DialogControl::InfoText {
+            text: format!(
+                "Saves the {name} table ({} rows) as CSV. Replace its values with ones measured \
+                 on your press brake, then choose the file under \"My bend table\" in \
+                 SM_SETTINGS.",
+                rows.len()
+            ),
+            align_h: None,
+        }))
+        .with_row(DialogRow::single(DialogControl::FilePicker {
+            id: "path".into(),
+            label: "File".into(),
+            default_path: file,
+            filter_name: "Bend table (CSV)".into(),
+            extensions: vec!["csv".into()],
+            save: true,
+        }));
+    let DialogResponse::Submitted(v) = host.show_dialog(dialog) else {
+        return;
+    };
+    let path = match v.get("path") {
+        Some(DialogValue::FilePath(p) | DialogValue::Text(p)) if !p.trim().is_empty() => p.clone(),
+        _ => {
+            host.push_error("Sheet Metal: no file was chosen");
+            return;
+        }
+    };
+    let mut text = format!(
+        "# {name} bend table written by the Open CAD Studio Sheet Metal plugin.\r\n\
+         # Values are millimetres and degrees bent (90 = right angle).\r\n"
+    );
+    text.push_str(&write_csv(values, &rows));
+    match std::fs::write(&path, text) {
+        Ok(()) => host.push_info(&format!("Sheet Metal: bend table saved to {path}")),
+        Err(e) => host.push_error(&format!("Sheet Metal: could not save {path}: {e}")),
+    }
+}
+
+// ── AI tools ────────────────────────────────────────────────────────────────
+
+fn method_arg(args: &serde_json::Value) -> Result<Method, String> {
+    match args["method"].as_str().unwrap_or("steel") {
+        "k_factor" => Ok(Method::KFactor(
+            args["k_factor"]
+                .as_f64()
+                .ok_or("method k_factor needs k_factor")?,
+        )),
+        id => Method::preset(id).ok_or_else(|| {
+            format!("unknown method '{id}': use steel, stainless_steel, aluminium or k_factor")
+        }),
+    }
+}
+
+const METHOD_SCHEMA: &str = r#""method":{"type":"string","enum":["steel","stainless_steel","aluminium","k_factor"],"description":"Material table (DIN 6935 starting values) or a K-factor. Default steel."},"k_factor":{"type":"number","description":"Neutral surface position, 0 to 1, for method k_factor."}"#;
+
+fn fold_json(f: &bend::Fold) -> serde_json::Value {
+    serde_json::json!({
+        "bend_angle_deg": f.angle_deg,
+        "bend_allowance_mm": f.allowance,
+        "bend_deduction_mm": f.deduction,
+        "outside_setback_mm": f.outside_setback,
+        "inside_setback_mm": f.inside_setback,
+        "k_factor": f.k_factor,
+    })
+}
+
+struct SheetMetalPlugin;
+
+impl BuiltinPlugin for SheetMetalPlugin {
+    fn manifest(&self) -> &'static PluginManifest {
+        &MANIFEST
+    }
+    fn ribbon(&self) -> Box<dyn CadModule> {
+        Box::new(SheetMetalTab)
+    }
+    fn on_load(&mut self, host: &mut dyn HostApi) {
+        for name in ["SM_FLAT", "SM_BENDCALC", "SM_TABLE", "SM_SETTINGS"] {
+            host.register_command_name(name);
+        }
+    }
+    fn dispatch(&self, host: &mut dyn HostApi, cmd: &str) -> bool {
+        match cmd.trim().to_ascii_uppercase().as_str() {
+            "SM_FLAT" => flat_command(host),
+            "SM_BENDCALC" => host.start_interactive(Box::new(ui::BendCalc::new())),
+            "SM_TABLE" => table_command(host),
+            "SM_SETTINGS" => settings_command(host),
+            _ => return false,
+        }
+        true
+    }
+
+    fn tools(&self) -> Vec<PluginTool> {
+        vec![
+            PluginTool {
+                name: "bend_calc".into(),
+                description: "Bend allowance, bend deduction, setbacks and K-factor of one \
+                              sheet metal bend (mm, degrees bent: 90 is a right angle)."
+                    .into(),
+                input_schema: format!(
+                    r#"{{"type":"object","properties":{{"thickness":{{"type":"number"}},"radius":{{"type":"number","description":"Inside bend radius"}},"angle":{{"type":"number","description":"Degrees bent"}},{METHOD_SCHEMA}}},"required":["thickness","radius","angle"],"additionalProperties":false}}"#
+                ),
+            },
+            PluginTool {
+                name: "flat_length".into(),
+                description: "Flat blank length of a press-brake part from its leg lengths \
+                              and the signed bend angle between each pair of legs (positive \
+                              bends up). Legs are measured to the outside, inside or centre \
+                              of the sheet as `reference` says; sharp corners use `radius`."
+                    .into(),
+                input_schema: format!(
+                    r#"{{"type":"object","properties":{{"legs":{{"type":"array","items":{{"type":"number"}}}},"angles":{{"type":"array","items":{{"type":"number"}}}},"thickness":{{"type":"number"}},"radius":{{"type":"number"}},"reference":{{"type":"string","enum":["outside","inside","centre"]}},{METHOD_SCHEMA}}},"required":["legs","angles","thickness","radius"],"additionalProperties":false}}"#
+                ),
+            },
+        ]
+    }
+
+    fn call_tool(
+        &mut self,
+        _host: &mut dyn HostApi,
+        name: &str,
+        arguments: &str,
+    ) -> Result<String, String> {
+        run_tool(name, arguments)
+    }
+}
+
+/// The AI tools' work, without the host they do not need.
+fn run_tool(name: &str, arguments: &str) -> Result<String, String> {
+    let args: serde_json::Value = serde_json::from_str(arguments).map_err(|e| e.to_string())?;
+    let num = |key: &str| args[key].as_f64().ok_or(format!("'{key}' is required"));
+    match name {
+        "bend_calc" => {
+            let f = fold(
+                &method_arg(&args)?,
+                num("thickness")?,
+                num("radius")?,
+                num("angle")?,
+            )?;
+            Ok(fold_json(&f).to_string())
+        }
+        "flat_length" => {
+            let list = |key: &str| -> Result<Vec<f64>, String> {
+                args[key]
+                    .as_array()
+                    .ok_or(format!("'{key}' must be a list of numbers"))?
+                    .iter()
+                    .map(|v| v.as_f64().ok_or(format!("'{key}' must hold numbers")))
+                    .collect()
+            };
+            let vertices = profile_from_legs(&list("legs")?, &list("angles")?)?;
+            let reference = Reference::from_key(args["reference"].as_str().unwrap_or("outside"))
+                .ok_or("reference is outside, inside or centre")?;
+            let sheet = Sheet {
+                thickness: num("thickness")?,
+                radius: num("radius")?,
+                method: method_arg(&args)?,
+                reference,
+            };
+            let flat = develop(&vertices, false, &sheet)?;
+            Ok(serde_json::json!({
+                "flat_length_mm": flat.length,
+                "flanges_mm": flat.flanges,
+                "bends": flat.bends.iter().map(|b| serde_json::json!({
+                    "number": b.number,
+                    "direction": if b.up { "up" } else { "down" },
+                    "centre_from_start_mm": b.centre,
+                    "fold": fold_json(&b.fold),
+                })).collect::<Vec<_>>(),
+            })
+            .to_string())
+        }
+        _ => Err(format!("unknown tool '{name}'")),
+    }
+}
+
+// The macro's C entry points take the host's raw pointers by its contract.
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "the export_plugin! entry points are the host's C ABI"
+)]
+mod export {
+    ocs_plugin_api::export_plugin!(super::SheetMetalPlugin);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ocs_plugin_api::host::acadrust::entities::LwPolyline;
+    use ocs_plugin_api::host::acadrust::Vector2;
+
+    #[test]
+    fn a_filleted_polyline_reads_as_a_profile() {
+        let mut p = LwPolyline::new();
+        p.add_point(Vector2::new(0.0, 0.0));
+        p.add_point_with_bulge(Vector2::new(46.0, 0.0), (std::f64::consts::PI / 8.0).tan());
+        p.add_point(Vector2::new(50.0, 4.0));
+        p.add_point(Vector2::new(50.0, 50.0));
+        let (v, closed, kind) = profile_of(&Entity::LwPolyline(p)).unwrap();
+        assert!(!closed && kind == "polyline" && v.len() == 4);
+        let sheet = Sheet {
+            thickness: 2.0,
+            radius: 2.0,
+            method: Method::KFactor(0.33),
+            reference: Reference::Outside,
+        };
+        let flat = develop(&v, false, &sheet).unwrap();
+        assert_eq!(flat.bends.len(), 1);
+        assert!(flat.bends[0].up);
+    }
+
+    #[test]
+    fn the_ai_tools_answer() {
+        for t in SheetMetalPlugin.tools() {
+            serde_json::from_str::<serde_json::Value>(&t.input_schema).expect("schema is JSON");
+        }
+        let args = r#"{"legs":[50,100,50],"angles":[90,90],"thickness":2,"radius":2,"method":"k_factor","k_factor":0.33}"#;
+        let v: serde_json::Value =
+            serde_json::from_str(&run_tool("flat_length", args).unwrap()).unwrap();
+        let l = v["flat_length_mm"].as_f64().unwrap();
+        assert!(
+            (l - (184.0 + std::f64::consts::PI * 2.66)).abs() < 1e-9,
+            "{l}"
+        );
+        assert_eq!(v["bends"][1]["direction"], "up");
+        let v: serde_json::Value = serde_json::from_str(
+            &run_tool("bend_calc", r#"{"thickness":2,"radius":2,"angle":90}"#).unwrap(),
+        )
+        .unwrap();
+        assert!((v["k_factor"].as_f64().unwrap() - 0.325).abs() < 1e-3);
+        assert!(run_tool("bend_calc", r#"{"thickness":2}"#)
+            .unwrap_err()
+            .contains("radius"));
+    }
+}
