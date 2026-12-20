@@ -3,11 +3,9 @@ name: release
 # Build the plugin for each desktop platform and attach the binaries and
 # plugin.toml to a GitHub Release when a v* tag is pushed. Open CAD Studio's
 # Plugin Manager picks the asset matching the user's system and installs it.
-# Publishing a release on GitHub (for example from the website, tag v0.1.0)
-# starts the build too.
+# Publishing a release on GitHub (for example from the website, with a new
+# tag such as v0.1.0) starts the build; one trigger, so it runs once.
 on:
-  push:
-    tags: ["v*"]
   release:
     types: [published]
 
