@@ -271,6 +271,8 @@ pub fn table_allowance(
 pub struct BendTablePreset {
     pub id: &'static str,
     pub label: &'static str,
+    /// kg per dm³ (g per cm³).
+    pub density: f64,
     thicknesses: &'static [f64],
     radii: &'static [f64],
 }
@@ -292,34 +294,84 @@ pub fn din6935_k(radius: f64, thickness: f64) -> f64 {
     }
 }
 
+/// The sheet thicknesses and inside radii of the shipped tables, mm.
+const THICKNESSES: &[f64] = &[
+    0.4, 0.5, 0.6, 0.7, 0.75, 0.8, 0.9, 1.0, 1.2, 1.25, 1.5, 1.6, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0,
+    8.0, 10.0, 12.0,
+];
+const RADII: &[f64] = &[
+    0.4, 0.5, 0.8, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0, 16.0, 20.0, 25.0,
+];
+
 /// The tables shipped with the plugin: starting values for air bending on a
-/// press brake, worked out by the correction factor of DIN 6935 over the
-/// thicknesses and inside radii usual for each material. Measured values of
-/// one's own tooling replace them.
-pub static BEND_TABLE_PRESETS: [BendTablePreset; 3] = [
+/// press brake, worked out by the correction factor of DIN 6935. That factor
+/// knows the radius and the thickness, not the material, so the tables of
+/// different materials start equal; measured values of one's own tooling
+/// replace them. The density is for the blank's weight.
+pub static BEND_TABLE_PRESETS: [BendTablePreset; 8] = [
     BendTablePreset {
         id: "steel",
         label: "Steel (mild)",
-        thicknesses: &[0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0],
-        radii: &[0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0],
+        density: 7.85,
+        thicknesses: THICKNESSES,
+        radii: RADII,
     },
     BendTablePreset {
-        id: "stainless_steel",
-        label: "Stainless steel",
-        thicknesses: &[0.5, 0.8, 1.0, 1.2, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0],
-        radii: &[0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0],
+        id: "galvanised",
+        label: "Galvanised steel",
+        density: 7.85,
+        thicknesses: THICKNESSES,
+        radii: RADII,
+    },
+    BendTablePreset {
+        id: "ss304",
+        label: "Stainless steel 304",
+        density: 7.9,
+        thicknesses: THICKNESSES,
+        radii: RADII,
+    },
+    BendTablePreset {
+        id: "ss316",
+        label: "Stainless steel 316",
+        density: 8.0,
+        thicknesses: THICKNESSES,
+        radii: RADII,
+    },
+    BendTablePreset {
+        id: "ss430",
+        label: "Stainless steel 430",
+        density: 7.7,
+        thicknesses: THICKNESSES,
+        radii: RADII,
     },
     BendTablePreset {
         id: "aluminium",
         label: "Aluminium",
-        thicknesses: &[0.5, 0.8, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0],
-        radii: &[0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0],
+        density: 2.7,
+        thicknesses: THICKNESSES,
+        radii: RADII,
+    },
+    BendTablePreset {
+        id: "brass",
+        label: "Brass",
+        density: 8.5,
+        thicknesses: THICKNESSES,
+        radii: RADII,
+    },
+    BendTablePreset {
+        id: "copper",
+        label: "Copper",
+        density: 8.9,
+        thicknesses: THICKNESSES,
+        radii: RADII,
     },
 ];
 
 impl BendTablePreset {
     /// The shipped table of an id.
     pub fn find(id: &str) -> Option<&'static BendTablePreset> {
+        // The stainless table's name before 304 and 316 were told apart.
+        let id = if id == "stainless_steel" { "ss304" } else { id };
         BEND_TABLE_PRESETS.iter().find(|p| p.id == id)
     }
 

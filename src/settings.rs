@@ -10,23 +10,52 @@ use ocs_plugin_api::dialog::DialogValue;
 
 use crate::bend::Method;
 use crate::profile::{Reference, Sheet};
-use crate::table::{self, short};
+use crate::relief::{Relief, Shape};
+use crate::table::{self, short, BEND_TABLE_PRESETS};
 
-/// The ways to give a fold's allowance, in the order the dialogs list them.
-pub const METHODS: [&str; 7] = [
+/// The ways to give a fold's allowance, in the order the dialogs list them:
+/// the shipped tables, then the shop's own values.
+pub const METHODS: [&str; 12] = [
     "Steel (mild): DIN 6935 table",
-    "Stainless steel: DIN 6935 table",
+    "Galvanised steel: DIN 6935 table",
+    "Stainless steel 304: DIN 6935 table",
+    "Stainless steel 316: DIN 6935 table",
+    "Stainless steel 430: DIN 6935 table",
     "Aluminium: DIN 6935 table",
+    "Brass: DIN 6935 table",
+    "Copper: DIN 6935 table",
     "K-factor",
     "Measured bend allowance (90°)",
     "Measured bend deduction (90°)",
     "My bend table (CSV file)",
 ];
-const PRESET_IDS: [&str; 3] = ["steel", "stainless_steel", "aluminium"];
-pub const M_KFACTOR: usize = 3;
-pub const M_ALLOWANCE: usize = 4;
-pub const M_DEDUCTION: usize = 5;
-pub const M_TABLE: usize = 6;
+pub const M_KFACTOR: usize = 8;
+pub const M_ALLOWANCE: usize = 9;
+pub const M_DEDUCTION: usize = 10;
+pub const M_TABLE: usize = 11;
+
+/// The name a method is saved under, so new materials do not shift it.
+fn method_key(method: usize) -> &'static str {
+    match method {
+        M_KFACTOR => "k_factor",
+        M_ALLOWANCE => "allowance_90",
+        M_DEDUCTION => "deduction_90",
+        M_TABLE => "table",
+        i => BEND_TABLE_PRESETS[i].id,
+    }
+}
+
+fn method_of(text: &str) -> Option<usize> {
+    // Up to 0.1.0 the place in that version's list was saved.
+    if let Ok(old) = text.parse::<usize>() {
+        let id = ["steel", "ss304", "aluminium"].get(old);
+        return Some(match id {
+            Some(id) => BEND_TABLE_PRESETS.iter().position(|p| p.id == *id)?,
+            None => (M_KFACTOR + old - 3).min(M_TABLE),
+        });
+    }
+    (0..METHODS.len()).find(|m| method_key(*m) == text)
+}
 
 /// What the user last chose.
 #[derive(Debug, Clone, PartialEq)]
@@ -45,6 +74,8 @@ pub struct Settings {
     /// The bend calculator's angle and whether it is the included angle.
     pub angle: f64,
     pub included: bool,
+    /// The relief cuts of an unfolded part.
+    pub relief: Relief,
 }
 
 impl Default for Settings {
@@ -62,6 +93,7 @@ impl Default for Settings {
             tangents: false,
             angle: 90.0,
             included: false,
+            relief: Relief::default(),
         }
     }
 }
@@ -70,8 +102,8 @@ impl Settings {
     /// The method the settings name, with a CSV table read from its file.
     pub fn method(&self) -> Result<Method, String> {
         match self.method {
-            i if i < PRESET_IDS.len() => {
-                Ok(Method::preset(PRESET_IDS[i]).expect("shipped table ids are known"))
+            i if i < BEND_TABLE_PRESETS.len() => {
+                Ok(Method::preset(BEND_TABLE_PRESETS[i].id).expect("shipped table ids are known"))
             }
             M_KFACTOR => Ok(Method::KFactor(self.k)),
             M_ALLOWANCE => Ok(Method::Allowance90(self.measured)),
@@ -100,6 +132,13 @@ impl Settings {
             method: self.method()?,
             reference: self.reference,
         })
+    }
+
+    /// What `area` (mm²) of the sheet weighs, kg; `None` when no material is
+    /// chosen, only a way to work out bends.
+    pub fn weight(&self, area: f64) -> Option<f64> {
+        let kg = area * self.thickness * BEND_TABLE_PRESETS.get(self.method)?.density * 1e-6;
+        kg.is_finite().then_some(kg)
     }
 
     /// The bend angle the calculator works with (degrees bent).
@@ -145,6 +184,11 @@ impl Settings {
         set("radius", &mut self.radius);
         set("width", &mut self.width);
         set("angle", &mut self.angle);
+        set("relief_width", &mut self.relief.width);
+        set("relief_depth", &mut self.relief.depth);
+        if let Some(i) = choice("relief") {
+            self.relief.shape = Shape::ALL[i.min(2)];
+        }
         if let Some(DialogValue::FilePath(p) | DialogValue::Text(p)) = values.get("table") {
             self.table_path = p.clone();
         }
@@ -179,8 +223,9 @@ impl Settings {
     fn to_text(&self) -> String {
         format!(
             "method={}\nk={}\nmeasured={}\ntable={}\nthickness={}\nradius={}\nreference={}\n\
-             width={}\nnotes={}\ntangents={}\nangle={}\nincluded={}\n",
-            self.method,
+             width={}\nnotes={}\ntangents={}\nangle={}\nincluded={}\nrelief={}\n\
+             relief_width={}\nrelief_depth={}\n",
+            method_key(self.method),
             self.k,
             self.measured,
             self.table_path,
@@ -191,7 +236,10 @@ impl Settings {
             self.notes,
             self.tangents,
             self.angle,
-            self.included
+            self.included,
+            self.relief.shape.key(),
+            self.relief.width,
+            self.relief.depth
         )
     }
 
@@ -210,9 +258,7 @@ impl Settings {
             };
             match key.trim() {
                 "method" => {
-                    if let Ok(v) = value.trim().parse::<usize>() {
-                        s.method = v.min(METHODS.len() - 1);
-                    }
+                    s.method = method_of(value.trim()).unwrap_or(s.method);
                 }
                 "k" => num(&mut s.k),
                 "measured" => num(&mut s.measured),
@@ -226,6 +272,9 @@ impl Settings {
                 "notes" => s.notes = value.trim() == "true",
                 "tangents" => s.tangents = value.trim() == "true",
                 "angle" => num(&mut s.angle),
+                "relief" => s.relief.shape = Shape::from_key(value.trim()).unwrap_or_default(),
+                "relief_width" => num(&mut s.relief.width),
+                "relief_depth" => num(&mut s.relief.depth),
                 "included" => s.included = value.trim() == "true",
                 _ => {}
             }
@@ -278,6 +327,8 @@ pub fn remember(settings: &Settings) {
         settings.radius,
         settings.width,
         settings.angle,
+        settings.relief.width,
+        settings.relief.depth,
     ]
     .iter()
     .all(|v| v.is_finite());
@@ -307,6 +358,38 @@ mod tests {
             ..Settings::default()
         };
         assert_eq!(Settings::from_text(&s.to_text()), s);
+    }
+
+    #[test]
+    fn the_methods_keep_their_names_across_versions() {
+        for (m, label) in METHODS.iter().enumerate() {
+            assert_eq!(method_of(method_key(m)), Some(m));
+            if let Some(p) = BEND_TABLE_PRESETS.get(m) {
+                assert!(label.starts_with(p.label), "{label}");
+            }
+        }
+        // Settings saved by 0.1.0.
+        let old = |n: &str| METHODS[Settings::from_text(&format!("method={n}\n")).method];
+        assert!(old("0").starts_with("Steel (mild)"));
+        assert!(old("1").starts_with("Stainless steel 304"));
+        assert!(old("2").starts_with("Aluminium"));
+        assert_eq!(old("3"), "K-factor");
+        assert_eq!(old("6"), "My bend table (CSV file)");
+    }
+
+    #[test]
+    fn a_blank_weighs_its_material() {
+        let ss316 = Settings {
+            method: method_of("ss316").unwrap(),
+            ..Settings::default()
+        };
+        // 1 m² of 2 mm 316.
+        assert!((ss316.weight(1e6).unwrap() - 16.0).abs() < 1e-9);
+        let k = Settings {
+            method: M_KFACTOR,
+            ..Settings::default()
+        };
+        assert_eq!(k.weight(1e6), None);
     }
 
     #[test]

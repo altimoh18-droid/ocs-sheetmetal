@@ -13,6 +13,7 @@ use ocs_plugin_api::host::{CommandStep, Handle, InteractiveCommand, PreviewWire}
 use crate::bend::fold;
 use crate::draw;
 use crate::profile::{develop, FlatPattern, Reference, Vertex};
+use crate::relief::{relieve, Shape};
 use crate::settings::{self, Settings, METHODS, M_ALLOWANCE, M_DEDUCTION, M_KFACTOR, M_TABLE};
 use crate::solid::Solid;
 use crate::table::short;
@@ -193,6 +194,9 @@ fn unfinished(s: &Settings, with_width: bool, with_angle: bool) -> Option<&'stat
     }
     if (s.method == M_ALLOWANCE || s.method == M_DEDUCTION) && !s.measured.is_finite() {
         return Some("measured value");
+    }
+    if !s.relief.width.is_finite() || !s.relief.depth.is_finite() {
+        return Some("relief cut's width and depth");
     }
     if with_width && !s.width.is_finite() {
         return Some("blank width");
@@ -400,7 +404,14 @@ fn flat_results(vertices: &[Vertex], closed: bool, s: &Settings) -> (String, Str
                 )
             };
             (
-                format!("Flat blank: {} × {} mm", short(flat.length), short(s.width)),
+                format!(
+                    "Flat blank: {} × {} mm{}",
+                    short(flat.length),
+                    short(s.width),
+                    s.weight(flat.length * s.width)
+                        .map(|kg| format!(", {} kg", short(kg)))
+                        .unwrap_or_default()
+                ),
                 bends,
             )
         }
@@ -604,12 +615,14 @@ fn blank_of(solid: &Solid, s: &Settings, flip: bool) -> Result<Blank, String> {
     if let Some(what) = unfinished(s, false, false) {
         return Err(format!("enter the {what}"));
     }
-    unfold(solid, &s.method()?, s.radius, flip)
+    let mut blank = unfold(solid, &s.method()?, s.radius, flip)?;
+    relieve(&mut blank, s.relief)?;
+    Ok(blank)
 }
 
 const UNFOLD_LABELS: [&str; 3] = ["r_blank", "r_bends", "r_warn"];
 
-fn unfold_results(blank: &Result<Blank, String>) -> [String; 3] {
+fn unfold_results(blank: &Result<Blank, String>, s: &Settings) -> [String; 3] {
     match blank {
         Ok(b) => {
             let bends: Vec<String> = b
@@ -627,12 +640,15 @@ fn unfold_results(blank: &Result<Blank, String>) -> [String; 3] {
                 .collect();
             [
                 format!(
-                    "Blank: {} × {} mm, {} mm sheet, {} cut-out{}",
+                    "Blank: {} × {} mm, {} mm sheet, {} cut-out{}{}",
                     short(b.size[0]),
                     short(b.size[1]),
                     short(b.thickness),
                     b.inner.len(),
-                    if b.inner.len() == 1 { "" } else { "s" }
+                    if b.inner.len() == 1 { "" } else { "s" },
+                    s.weight(b.area)
+                        .map(|kg| format!(", {} kg", short(kg)))
+                        .unwrap_or_default()
                 ),
                 if bends.is_empty() {
                     "No bends: the part is flat.".to_string()
@@ -724,11 +740,61 @@ impl UnfoldCommand {
                     default: self.flip,
                 },
             ]))
+            .with_row(heading("Relief cuts"))
+            .with_row(DialogRow::single(DialogControl::RadioGroup {
+                id: "relief".into(),
+                label: "Where a bend would tear the sheet".into(),
+                options: Shape::LABELS.iter().map(|l| l.to_string()).collect(),
+                default_index: self.settings.relief.shape as usize,
+                horizontal: true,
+            }))
+            .with_row(DialogRow::new(vec![
+                number(
+                    "relief_width",
+                    "Width (mm)",
+                    self.settings.relief.width,
+                    Some(0.0),
+                    0.5,
+                ),
+                number(
+                    "relief_depth",
+                    "Depth (mm)",
+                    self.settings.relief.depth,
+                    Some(0.0),
+                    0.5,
+                ),
+            ]))
             .with_row(heading("Result"));
-        for (id, value) in UNFOLD_LABELS.iter().zip(unfold_results(&self.work_out())) {
+        for (id, value) in UNFOLD_LABELS
+            .iter()
+            .zip(unfold_results(&self.work_out(), &self.settings))
+        {
             dialog = dialog.with_row(label(id, value));
         }
         dialog.disabled.push("thickness".into());
+        if self.settings.relief.shape == Shape::None {
+            dialog.disabled.push("relief_width".into());
+            dialog.disabled.push("relief_depth".into());
+        }
+        let tips = [
+            (
+                "relief",
+                "Cut beside a bend that ends next to flat material, and in corners where two \
+                 bends meet. Reliefs modelled in the part are kept as they are.",
+            ),
+            (
+                "relief_width",
+                "0 = automatic: the sheet thickness, at least 1 mm.",
+            ),
+            (
+                "relief_depth",
+                "How far the cut goes into the flat, from where the bend starts. 0 = automatic: \
+                 inside radius plus thickness. Corner cuts take their size from the bends.",
+            ),
+        ];
+        for (id, tip) in tips {
+            dialog.tooltips.insert(id.into(), tip.into());
+        }
         dialog.tooltips.insert(
             "flip".into(),
             "Turns the blank over: bends up become bends down. The size stays the same.".into(),
@@ -755,7 +821,14 @@ impl InteractiveCommand for UnfoldCommand {
         }
         let mut out = HashMap::new();
         enabled_updates(&self.settings, &mut out);
-        for (id, value) in UNFOLD_LABELS.iter().zip(unfold_results(&blank)) {
+        let cut = self.settings.relief.shape != Shape::None;
+        for id in ["relief_width", "relief_depth"] {
+            out.insert(id.into(), DialogValue::Enabled(cut));
+        }
+        for (id, value) in UNFOLD_LABELS
+            .iter()
+            .zip(unfold_results(&blank, &self.settings))
+        {
             out.insert(id.to_string(), text(value));
         }
         DialogActionResponse::UpdateValues(out)
@@ -793,7 +866,14 @@ impl InteractiveCommand for UnfoldCommand {
                     width: 0.0,
                     notes: self.settings.notes,
                     tangents: self.settings.tangents,
-                    sheet: format!("t {} mm, {method}", short(self.thickness)),
+                    sheet: format!(
+                        "t {} mm, {method}{}",
+                        short(self.thickness),
+                        self.settings
+                            .weight(blank.area)
+                            .map(|kg| format!(", {} kg", short(kg)))
+                            .unwrap_or_default()
+                    ),
                 };
                 CommandStep::CommitManyAndEnd(draw::unfolded(blank, pt, &options))
             }
@@ -803,6 +883,30 @@ impl InteractiveCommand for UnfoldCommand {
     fn on_enter(&mut self) -> CommandStep {
         CommandStep::Cancel
     }
+}
+
+/// The dialog of SM_EXPORT: which file, and whether the bend lines go along.
+pub fn export_dialog(about: String, path: String, bends: bool) -> DialogDef {
+    DialogDef::new("Sheet Metal: Export DXF")
+        .submit_label("Export")
+        .width(480.0)
+        .with_row(DialogRow::single(DialogControl::InfoText {
+            text: about,
+            align_h: None,
+        }))
+        .with_row(DialogRow::single(DialogControl::FilePicker {
+            id: "path".into(),
+            label: "DXF file".into(),
+            default_path: path,
+            filter_name: "Drawing exchange (DXF)".into(),
+            extensions: vec!["dxf".into()],
+            save: true,
+        }))
+        .with_row(DialogRow::single(DialogControl::Checkbox {
+            id: "bends".into(),
+            label: "Bend lines too (layers BEND_UP and BEND_DOWN)".into(),
+            default: bends,
+        }))
 }
 
 /// SM_UNFOLD with nothing selected: pick the solid, then run SM_UNFOLD again.
@@ -821,6 +925,63 @@ impl InteractiveCommand for PickSolid {
     }
     fn on_point(&mut self, _pt: [f64; 3]) -> CommandStep {
         CommandStep::NeedPoint
+    }
+}
+
+// ── Forms ───────────────────────────────────────────────────────────────────
+
+/// What a form's work has to say, for the dispatch of SM_REPORT to print.
+pub static REPORT: Mutex<Vec<Result<String, String>>> = Mutex::new(Vec::new());
+
+/// The answers of a submitted form, and what to tell the user about them.
+type Work = Box<dyn FnOnce(&HashMap<String, DialogValue>) -> Vec<Result<String, String>> + Send>;
+
+/// A dialog that is filled in once. The host hands a dialog's answers only to
+/// a running command, so a plain form is one too.
+pub struct Form {
+    dialog: DialogDef,
+    work: Option<Work>,
+}
+
+impl Form {
+    pub fn new(
+        dialog: DialogDef,
+        work: impl FnOnce(&HashMap<String, DialogValue>) -> Vec<Result<String, String>> + Send + 'static,
+    ) -> Self {
+        Form {
+            dialog,
+            work: Some(Box::new(work)),
+        }
+    }
+}
+
+impl InteractiveCommand for Form {
+    fn prompt(&self) -> String {
+        self.dialog.title.clone()
+    }
+    fn on_point(&mut self, _pt: [f64; 3]) -> CommandStep {
+        CommandStep::NeedPoint
+    }
+    fn modal_dialog(&self) -> Option<DialogDef> {
+        self.work.is_some().then(|| self.dialog.clone())
+    }
+    fn on_dialog_action(&mut self, event: DialogEvent) -> DialogActionResponse {
+        // Only the sheet's fields depend on one another.
+        let mut out = HashMap::new();
+        if let Some(DialogValue::Choice { index, .. }) = values_of(&event).get("method") {
+            for (id, on) in method_fields(*index) {
+                out.insert(id.into(), DialogValue::Enabled(on));
+            }
+        }
+        DialogActionResponse::UpdateValues(out)
+    }
+    fn on_dialog_response(&mut self, response: DialogResponse) -> CommandStep {
+        let work = self.work.take();
+        let (DialogResponse::Submitted(values), Some(work)) = (response, work) else {
+            return CommandStep::Cancel;
+        };
+        *REPORT.lock().unwrap_or_else(|e| e.into_inner()) = work(&values);
+        CommandStep::Dispatch("SM_REPORT".into())
     }
 }
 
@@ -867,10 +1028,7 @@ pub fn settings_dialog(s: &Settings) -> DialogDef {
                 default: s.tangents,
             },
         ]));
-    // A plain dialog gets no change events, so every field stays editable.
-    let mut dialog = with_sheet_extras(dialog, s);
-    dialog.disabled.clear();
-    dialog
+    with_sheet_extras(dialog, s)
 }
 
 #[cfg(test)]

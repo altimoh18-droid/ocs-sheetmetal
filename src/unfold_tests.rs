@@ -258,3 +258,187 @@ fn the_blank_is_drawn_on_the_cutting_layers() {
     };
     assert!(outline.is_closed && outline.vertices.iter().all(|v| v.location.x > 10.0 - 1e-6));
 }
+
+// ---- relief cuts and DXF files -----------------------------------------------------------------
+
+use crate::relief::{relieve, Relief, Shape};
+
+fn relief(shape: Shape) -> Relief {
+    Relief {
+        shape,
+        width: 0.0,
+        depth: 0.0,
+    }
+}
+
+/// Whether the point lies in the blank's material.
+fn in_sheet(blank: &Blank, p: V2) -> bool {
+    let ring = blank.outer.points();
+    (0..ring.len()).fold(false, |odd, k| {
+        let (a, b) = (ring[k], ring[(k + 1) % ring.len()]);
+        let crosses = (a[1] > p[1]) != (b[1] > p[1])
+            && p[0] < (b[0] - a[0]) * (p[1] - a[1]) / (b[1] - a[1]) + a[0];
+        odd != crosses
+    })
+}
+
+#[test]
+fn a_flange_narrower_than_its_plate_gets_a_slot_on_either_side() {
+    let plain = unfold(&part("tab"), &steel(), 2.0, false).unwrap();
+    assert_eq!(plain.bends.len(), 1);
+    let mut warned = plain.clone();
+    relieve(&mut warned, relief(Shape::None)).unwrap();
+    assert_eq!(warned.outer, plain.outer);
+    assert!(
+        warned.warnings[0].contains("tear in 2 places"),
+        "{:?}",
+        warned.warnings
+    );
+
+    let mut square = plain.clone();
+    relieve(&mut square, relief(Shape::Square)).unwrap();
+    // Two slots as wide as the sheet is thick, 2 + 2 mm into the plate.
+    assert!(
+        near(plain.area - square.area, 2.0 * 2.0 * 4.0),
+        "{}",
+        plain.area - square.area
+    );
+    assert_eq!(square.size, plain.size);
+    // The flange keeps its width: the bend line is as long as before.
+    let long = |b: &Blank| dist2(b.bends[0].lines[0][0], b.bends[0].lines[0][1]);
+    assert!(near(long(&square), 40.0) && near(long(&plain), 40.0));
+
+    let mut round = plain.clone();
+    let wide = Relief {
+        shape: Shape::Round,
+        width: 3.0,
+        depth: 5.0,
+    };
+    relieve(&mut round, wide).unwrap();
+    let slot = 3.0 * 3.5 + std::f64::consts::PI * 1.5 * 1.5 / 2.0;
+    let Contour::Path(v) = &round.outer else {
+        panic!()
+    };
+    // Their ends are true arcs.
+    assert_eq!(v.iter().filter(|(_, b)| b.abs() > 0.9).count(), 2, "{v:?}");
+    let cut = plain.area - round.area;
+    assert!((cut - 2.0 * slot).abs() < 0.02, "{cut} {slot}");
+}
+
+#[test]
+fn reliefs_modelled_in_the_part_are_left_alone() {
+    let plain = unfold(&part("tab_relieved"), &steel(), 2.0, false).unwrap();
+    let mut blank = plain.clone();
+    relieve(&mut blank, relief(Shape::Square)).unwrap();
+    assert_eq!(blank, plain);
+}
+
+#[test]
+fn tray_corners_are_cut_where_their_bends_meet() {
+    let plain = unfold(&part("tray"), &steel(), 1.0, false).unwrap();
+    for shape in [Shape::Square, Shape::Round] {
+        let mut blank = plain.clone();
+        relieve(&mut blank, relief(shape)).unwrap();
+        assert!(blank.area < plain.area);
+        assert!(
+            blank.warnings.iter().any(|w| w.contains("4 relief cuts")),
+            "{:?}",
+            blank.warnings
+        );
+        // The point the bend lines of a corner meet in is gone.
+        let (across, along): (Vec<&[V2; 2]>, Vec<&[V2; 2]>) = blank
+            .bends
+            .iter()
+            .flat_map(|b| &b.lines)
+            .partition(|[a, b]| (a[0] - b[0]).abs() < 1e-6);
+        assert_eq!((across.len(), along.len()), (2, 2));
+        for v in &across {
+            for h in &along {
+                assert!(!in_sheet(&blank, [v[0][0], h[0][1]]));
+            }
+        }
+        // The flanges keep their full height.
+        assert!(near(blank.size[0], plain.size[0]) && near(blank.size[1], plain.size[1]));
+    }
+}
+
+#[test]
+fn a_plain_channel_needs_no_relief() {
+    let mut blank = unfold(&part("channel_holes"), &steel(), 2.0, false).unwrap();
+    let plain = blank.clone();
+    relieve(&mut blank, relief(Shape::Round)).unwrap();
+    assert_eq!(blank, plain);
+}
+
+#[test]
+fn only_the_blanks_are_written_to_dxf() {
+    use ocs_plugin_api::host::acadrust::entities::{Line, Text};
+    use ocs_plugin_api::host::acadrust::Vector3;
+    use ocs_plugin_api::host::{EntityType as E, Handle};
+    let options = |sheet: &str| crate::draw::Options {
+        width: 0.0,
+        notes: true,
+        tangents: true,
+        sheet: sheet.into(),
+    };
+    let channel = unfold(&part("channel_holes"), &steel(), 2.0, false).unwrap();
+    let mut tray = unfold(&part("tray"), &steel(), 1.0, false).unwrap();
+    relieve(&mut tray, relief(Shape::Round)).unwrap();
+    let mut all = crate::draw::unfolded(&channel, [500.0, 80.0, 0.0], &options("t 2 mm, Steel"));
+    all.extend(crate::draw::unfolded(
+        &tray,
+        [-900.0, 20.0, 0.0],
+        &options("t 1 mm, Steel"),
+    ));
+    // Other things of the drawing.
+    all.push(E::Line(Line::from_coords(
+        500.0, 80.0, 0.0, 600.0, 90.0, 0.0,
+    )));
+    all.push(E::Text(Text::with_value(
+        "PART 7",
+        Vector3::new(510.0, 90.0, 0.0),
+    )));
+    let drawing: Vec<(Handle, E)> = all
+        .into_iter()
+        .enumerate()
+        .map(|(k, e)| (Handle::new(100 + k as u64), e))
+        .collect();
+    let found = crate::dxf::blanks(&drawing).unwrap();
+    assert_eq!(found.len(), 2);
+    let one = found.iter().find(|b| b.cut.len() == 4).unwrap();
+    assert_eq!(one.bends.len(), 2);
+    assert_eq!(one.name(), "blank-300x192.3-t2");
+    let other = found.iter().find(|b| b.cut.len() == 1).unwrap();
+    assert_eq!(
+        (other.bends.len(), other.thickness.as_deref()),
+        (4, Some("1"))
+    );
+
+    let dir = std::env::temp_dir().join("ocs-sheetmetal-dxf");
+    std::fs::create_dir_all(&dir).unwrap();
+    for (blank, name) in [(one, "channel"), (other, "tray")] {
+        blank.write(&dir.join(format!("{name}.dxf")), true).unwrap();
+        let cut = dir.join(format!("{name}-cut.dxf"));
+        blank.write(&cut, false).unwrap();
+        let text = std::fs::read_to_string(cut).unwrap();
+        assert!(text.contains("CUT_OUTER") && !text.contains("BEND_"));
+    }
+    let names = |chosen: &str, n: usize| -> Vec<String> {
+        crate::dxf::paths(chosen, n)
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect()
+    };
+    assert_eq!(names("a.DXF", 1), ["a.dxf"]);
+    assert_eq!(names("a", 2), ["a-1.dxf", "a-2.dxf"]);
+}
+
+#[test]
+fn an_open_outline_is_not_exported() {
+    use ocs_plugin_api::host::acadrust::entities::Line;
+    use ocs_plugin_api::host::{EntityType as E, Handle};
+    let mut l = Line::from_coords(0.0, 0.0, 0.0, 10.0, 0.0, 0.0);
+    l.common.layer = "CUT_OUTER".into();
+    let e = crate::dxf::blanks(&[(Handle::new(1), E::Line(l))]).unwrap_err();
+    assert!(e.contains("closed polyline"));
+}

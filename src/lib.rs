@@ -3,6 +3,7 @@
 //!
 //! - `SM_UNFOLD`: the flat blank of a bent 3D solid, holes and cut-outs
 //!   included.
+//! - `SM_EXPORT`: the flat blanks of the drawing as DXF files for the laser.
 //! - `SM_FLAT`: the flat blank of a press-brake part from its side profile,
 //!   with bend lines (up/down) and notes on their own layers.
 //! - `SM_BENDCALC`: bend allowance, deduction, setbacks and K-factor of one
@@ -16,14 +17,16 @@
 
 pub mod bend;
 pub mod draw;
+pub mod dxf;
 pub mod profile;
+pub mod relief;
 pub mod settings;
 pub mod solid;
 pub mod table;
 pub mod ui;
 pub mod unfold;
 
-use ocs_plugin_api::dialog::{DialogControl, DialogDef, DialogResponse, DialogRow, DialogValue};
+use ocs_plugin_api::dialog::{DialogControl, DialogDef, DialogRow, DialogValue};
 use ocs_plugin_api::host::acadrust::entities::EntityType as Entity;
 use ocs_plugin_api::host::{BuiltinPlugin, Handle, HostApi, PluginTool};
 use ocs_plugin_api::manifest::{ApiVersion, PluginManifest};
@@ -80,6 +83,11 @@ impl CadModule for SheetMetalTab {
                             "SM_FLAT",
                             "Flat Blank",
                             include_bytes!("../assets/flat.svg"),
+                        )),
+                        RibbonItem::LargeTool(tool(
+                            "SM_EXPORT",
+                            "Export DXF",
+                            include_bytes!("../assets/export.svg"),
                         )),
                     ],
                 },
@@ -245,30 +253,133 @@ fn unfold_command(host: &mut dyn HostApi) {
     }
 }
 
+/// SM_EXPORT: the selected blanks, or all of the drawing's, as DXF files.
+fn export_command(host: &mut dyn HostApi) {
+    let mut handles = Vec::new();
+    host.document_reader().for_each_entity(&mut |e| {
+        if dxf::is_blank_layer(e.layer_name) {
+            handles.push(e.handle);
+        }
+    });
+    let read = host.entities_batch(&handles).map(|entities| {
+        let found = handles.iter().copied().zip(entities);
+        found.filter_map(|(h, e)| Some((h, e?))).collect::<Vec<_>>()
+    });
+    let mut blanks = match read.and_then(|entities| dxf::blanks(&entities)) {
+        Ok(blanks) => blanks,
+        Err(e) => return host.push_error(&format!("Sheet Metal: not exported: {e}")),
+    };
+    if blanks.is_empty() {
+        return host.push_error(
+            "Sheet Metal: there is no flat blank in the drawing (an outline on layer CUT_OUTER). \
+             Make one with SM_UNFOLD or SM_FLAT",
+        );
+    }
+    let selection = host.selection();
+    let any = blanks.iter().any(|b| selection.contains(&b.outline));
+    if any {
+        blanks.retain(|b| selection.contains(&b.outline));
+    }
+    let about = if let [one] = &blanks[..] {
+        format!(
+            "Exports the flat blank of {} × {} mm: its outline, {} cut-out{} and {} bend line{}, \
+             starting at 0,0, in millimetres. Dimensions and notes stay out.",
+            short(one.size[0]),
+            short(one.size[1]),
+            one.cut.len() - 1,
+            if one.cut.len() == 2 { "" } else { "s" },
+            one.bends.len(),
+            if one.bends.len() == 1 { "" } else { "s" },
+        )
+    } else {
+        format!(
+            "Exports {} flat blanks, each into a file of its own: -1, -2, … is added to the name. \
+             {} Dimensions and notes stay out.",
+            blanks.len(),
+            if any {
+                "These are the ones selected."
+            } else {
+                "To export only some, select their outlines first."
+            }
+        )
+    };
+    let name = if blanks.len() == 1 {
+        blanks[0].name()
+    } else {
+        "blank".to_string()
+    };
+    let folder = host
+        .document_path(host.tab_id())
+        .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+        .unwrap_or_default();
+    let path = folder.join(format!("{name}.dxf"));
+    let dialog = ui::export_dialog(about, path.to_string_lossy().into_owned(), true);
+    host.start_interactive(Box::new(ui::Form::new(dialog, move |v| {
+        let Some(chosen) = chosen_path(v) else {
+            return vec![Err("no file was chosen".into())];
+        };
+        let bends = !matches!(v.get("bends"), Some(DialogValue::Bool(false)));
+        blanks
+            .iter()
+            .zip(dxf::paths(&chosen, blanks.len()))
+            .map(|(blank, path)| {
+                blank
+                    .write(&path, bends)
+                    .map(|()| {
+                        format!(
+                            "{} × {} mm blank saved to {}",
+                            short(blank.size[0]),
+                            short(blank.size[1]),
+                            path.display()
+                        )
+                    })
+                    .map_err(|e| format!("not saved: {e}"))
+            })
+            .collect()
+    })));
+}
+
+/// Prints what the last form did.
+fn report(host: &mut dyn HostApi) {
+    let lines = std::mem::take(&mut *ui::REPORT.lock().unwrap_or_else(|e| e.into_inner()));
+    for line in lines {
+        match line {
+            Ok(text) => host.push_info(&format!("Sheet Metal: {text}")),
+            Err(text) => host.push_error(&format!("Sheet Metal: {text}")),
+        }
+    }
+}
+
+/// Keeps the sheet settings of a submitted dialog.
+fn keep_settings(mut s: settings::Settings) -> Result<String, String> {
+    let checked = s
+        .sheet()
+        .and_then(|sheet| fold(&sheet.method, sheet.thickness, sheet.radius, 90.0));
+    let f = checked.map_err(|e| format!("not saved: {e}"))?;
+    // A value the chosen method does not use must not stop the saving.
+    let was = settings::current();
+    for (new, old) in [(&mut s.k, was.k), (&mut s.measured, was.measured)] {
+        if !new.is_finite() {
+            *new = old;
+        }
+    }
+    settings::remember(&s);
+    Ok(format!(
+        "{}. A 90° bend: BA {} mm, BD {} mm, K {}.",
+        s.describe(),
+        short(f.allowance),
+        f.deduction.map(short).unwrap_or_default(),
+        short(f.k_factor)
+    ))
+}
+
 fn settings_command(host: &mut dyn HostApi) {
     let mut s = settings::current();
-    match host.show_dialog(ui::settings_dialog(&s)) {
-        DialogResponse::Submitted(values) => {
-            s.read(&values);
-            match s.sheet() {
-                Ok(sheet) => match fold(&sheet.method, sheet.thickness, sheet.radius, 90.0) {
-                    Ok(f) => {
-                        settings::remember(&s);
-                        host.push_info(&format!(
-                            "Sheet Metal: {}. A 90° bend: BA {} mm, BD {} mm, K {}.",
-                            s.describe(),
-                            short(f.allowance),
-                            f.deduction.map(short).unwrap_or_default(),
-                            short(f.k_factor)
-                        ));
-                    }
-                    Err(e) => host.push_error(&format!("Sheet Metal: not saved: {e}")),
-                },
-                Err(e) => host.push_error(&format!("Sheet Metal: not saved: {e}")),
-            }
-        }
-        DialogResponse::Cancelled => {}
-    }
+    let dialog = ui::settings_dialog(&s);
+    host.start_interactive(Box::new(ui::Form::new(dialog, move |values| {
+        s.read(values);
+        vec![keep_settings(s)]
+    })));
 }
 
 fn table_command(host: &mut dyn HostApi) {
@@ -307,24 +418,29 @@ fn table_command(host: &mut dyn HostApi) {
             extensions: vec!["csv".into()],
             save: true,
         }));
-    let DialogResponse::Submitted(v) = host.show_dialog(dialog) else {
-        return;
-    };
-    let path = match v.get("path") {
-        Some(DialogValue::FilePath(p) | DialogValue::Text(p)) if !p.trim().is_empty() => p.clone(),
-        _ => {
-            host.push_error("Sheet Metal: no file was chosen");
-            return;
+    host.start_interactive(Box::new(ui::Form::new(dialog, move |v| {
+        let Some(path) = chosen_path(v) else {
+            return vec![Err("no file was chosen".into())];
+        };
+        let mut text = format!(
+            "# {name} bend table written by the Open CAD Studio Sheet Metal plugin.\r\n\
+             # Values are millimetres and degrees bent (90 = right angle).\r\n"
+        );
+        text.push_str(&write_csv(values, &rows));
+        vec![match std::fs::write(&path, text) {
+            Ok(()) => Ok(format!("bend table saved to {path}")),
+            Err(e) => Err(format!("could not save {path}: {e}")),
+        }]
+    })));
+}
+
+/// The file a form's file picker names.
+fn chosen_path(values: &std::collections::HashMap<String, DialogValue>) -> Option<String> {
+    match values.get("path") {
+        Some(DialogValue::FilePath(p) | DialogValue::Text(p)) if !p.trim().is_empty() => {
+            Some(p.clone())
         }
-    };
-    let mut text = format!(
-        "# {name} bend table written by the Open CAD Studio Sheet Metal plugin.\r\n\
-         # Values are millimetres and degrees bent (90 = right angle).\r\n"
-    );
-    text.push_str(&write_csv(values, &rows));
-    match std::fs::write(&path, text) {
-        Ok(()) => host.push_info(&format!("Sheet Metal: bend table saved to {path}")),
-        Err(e) => host.push_error(&format!("Sheet Metal: could not save {path}: {e}")),
+        _ => None,
     }
 }
 
@@ -338,12 +454,12 @@ fn method_arg(args: &serde_json::Value) -> Result<Method, String> {
                 .ok_or("method k_factor needs k_factor")?,
         )),
         id => Method::preset(id).ok_or_else(|| {
-            format!("unknown method '{id}': use steel, stainless_steel, aluminium or k_factor")
+            format!("unknown method '{id}': use steel, galvanised, ss304, ss316, ss430, aluminium, brass, copper or k_factor")
         }),
     }
 }
 
-const METHOD_SCHEMA: &str = r#""method":{"type":"string","enum":["steel","stainless_steel","aluminium","k_factor"],"description":"Material table (DIN 6935 starting values) or a K-factor. Default steel."},"k_factor":{"type":"number","description":"Neutral surface position, 0 to 1, for method k_factor."}"#;
+const METHOD_SCHEMA: &str = r#""method":{"type":"string","enum":["steel","galvanised","ss304","ss316","ss430","aluminium","brass","copper","k_factor"],"description":"Material table (DIN 6935 starting values) or a K-factor. Default steel."},"k_factor":{"type":"number","description":"Neutral surface position, 0 to 1, for method k_factor."}"#;
 
 fn fold_json(f: &bend::Fold) -> serde_json::Value {
     serde_json::json!({
@@ -369,6 +485,7 @@ impl BuiltinPlugin for SheetMetalPlugin {
         for name in [
             "SM_UNFOLD",
             "SM_FLAT",
+            "SM_EXPORT",
             "SM_BENDCALC",
             "SM_TABLE",
             "SM_SETTINGS",
@@ -380,9 +497,11 @@ impl BuiltinPlugin for SheetMetalPlugin {
         match cmd.trim().to_ascii_uppercase().as_str() {
             "SM_UNFOLD" => unfold_command(host),
             "SM_FLAT" => flat_command(host),
+            "SM_EXPORT" => export_command(host),
             "SM_BENDCALC" => host.start_interactive(Box::new(ui::BendCalc::new())),
             "SM_TABLE" => table_command(host),
             "SM_SETTINGS" => settings_command(host),
+            "SM_REPORT" => report(host),
             _ => return false,
         }
         true

@@ -8,6 +8,7 @@ holes and bend lines on their own layers, ready for the laser.
 |---|---|---|
 | `SM_UNFOLD` | Sheet Metal › Unfold | Flat blank of a bent 3D solid, holes and cut-outs included |
 | `SM_FLAT` | Sheet Metal › Flat Blank | Flat blank of a part from its side profile |
+| `SM_EXPORT` | Sheet Metal › Export DXF | Only the flat blanks, as DXF files for the laser |
 | `SM_BENDCALC` | Sheet Metal › Bend Calculator | BA, BD, setbacks and K-factor of one bend, live |
 | `SM_TABLE` | Sheet Metal › Bend Table | Saves the active bend table as CSV to edit |
 | `SM_SETTINGS` | Sheet Metal › Sheet Settings | Material, thickness, radius, bend method |
@@ -24,6 +25,13 @@ holes and bend lines on their own layers, ready for the laser.
 The blank is seen from the side most bends go up on; **Show the other side**
 turns it over. Bends are worked out as set in Sheet Settings, the same way as
 for `SM_FLAT`, so both commands give the same size.
+
+**Relief cuts:** a sheet tears where a bend ends beside flat material and in
+corners where two bends meet. Choose **Square** or **Round** and the cuts are
+taken out of the outline: a slot on either side of a narrower flange, and a
+cut-out where the bend lines of a corner cross. A width or depth of 0 is worked
+out (the sheet thickness; inside radius plus thickness). With **None** the
+dialog says where the sheet can tear. Reliefs modelled in the part are kept.
 
 A part that closes on itself (a tray with closed corners, a tube) is opened
 along its corners or one edge, and the dialog says so: check where the seam is
@@ -58,13 +66,23 @@ expects:
 **Up and down (`SM_FLAT`):** walking the polyline from its first point, a bend where it
 turns left (counter-clockwise) is UP, a bend where it turns right is DOWN.
 
+## DXF files for the laser
+
+`SM_EXPORT` writes the flat blanks of the drawing, or only those whose outline
+is selected, each into a DXF file of its own: the outline, the holes and (if
+wanted) the bend lines, with the lower-left corner at 0,0, in millimetres.
+Dimensions, notes and 3D parts stay out. The files are DXF 2000.
+
 ## How bends are worked out
 
 Choose one in the settings:
 
-- **Steel, stainless steel or aluminium (DIN 6935 table):** starting values
-  for air bending from the DIN 6935 correction factor, for 0.5 to 6 mm sheet
-  and 0.5 to 8 mm radii, linear between rows.
+- **A material (DIN 6935 table):** mild and galvanised steel, stainless steel
+  304, 316 and 430, aluminium, brass, copper. Starting values for air bending
+  from the DIN 6935 correction factor, for 0.4 to 12 mm sheet and 0.4 to 25 mm
+  radii, linear between rows. The factor knows the radius and the thickness,
+  not the material, so the materials start equal and differ in the weight
+  shown; measured values tell them apart.
 - **K-factor:** your own K (0.33 to 0.45 is usual for air bending).
 - **Measured bend allowance or deduction (90°):** from a test piece bent on
   your press brake; other angles follow from the same neutral surface.
@@ -119,3 +137,8 @@ GPL-3.0-only. The bend table maths, its CSV format and the DIN 6935 tables in
 Copyright (c) 2026 MitCad contributors, under the MIT License
 ([`LICENSES/MIT-MitCad.txt`](LICENSES/MIT-MitCad.txt)). The flat pattern
 layer names follow MitCad's flat pattern DXF.
+
+The relief cuts use the
+[cavalier_contours](https://github.com/jbuckmccready/cavalier_contours) library,
+Copyright (c) 2021 Jedidiah Buck McCready, under the MIT License
+([`LICENSES/MIT-cavalier_contours.txt`](LICENSES/MIT-cavalier_contours.txt)).

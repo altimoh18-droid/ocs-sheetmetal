@@ -7,6 +7,12 @@
   `CUT_INNER`), stops bend lines at holes and notches, and gives the same size
   as `SM_FLAT` for the same part. Sharp corners take the shop's inside radius.
   Parts that cannot be laid flat are refused with the reason.
+- Relief cuts in `SM_UNFOLD`: square or round, at the ends of a bend beside
+  flat material and in corners where two bends meet.
+- `SM_EXPORT`: writes only the flat blanks as DXF files, each from 0,0 in mm.
+- More materials (galvanised steel, stainless steel 304, 316 and 430, brass,
+  copper) and sheet from 0.4 to 12 mm; the blank's weight in kg.
+- Fixed: `SM_SETTINGS` and `SM_TABLE` did not keep what was filled in.
 - New ribbon icons that follow the light and dark themes.
 - Needs plugin API 82 (`solid.boundary@1`).
 

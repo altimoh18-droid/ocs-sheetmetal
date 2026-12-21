@@ -22,22 +22,22 @@ use crate::table::short;
 
 pub type V2 = [f64; 2];
 
-fn add2(a: V2, b: V2) -> V2 {
+pub(crate) fn add2(a: V2, b: V2) -> V2 {
     [a[0] + b[0], a[1] + b[1]]
 }
-fn sub2(a: V2, b: V2) -> V2 {
+pub(crate) fn sub2(a: V2, b: V2) -> V2 {
     [a[0] - b[0], a[1] - b[1]]
 }
-fn scale2(a: V2, k: f64) -> V2 {
+pub(crate) fn scale2(a: V2, k: f64) -> V2 {
     [a[0] * k, a[1] * k]
 }
-fn dot2(a: V2, b: V2) -> f64 {
+pub(crate) fn dot2(a: V2, b: V2) -> f64 {
     a[0] * b[0] + a[1] * b[1]
 }
-fn cross2(a: V2, b: V2) -> f64 {
+pub(crate) fn cross2(a: V2, b: V2) -> f64 {
     a[0] * b[1] - a[1] * b[0]
 }
-fn left(a: V2) -> V2 {
+pub(crate) fn left(a: V2) -> V2 {
     [-a[1], a[0]]
 }
 fn dist2(a: V2, b: V2) -> f64 {
@@ -104,7 +104,7 @@ impl Contour {
 }
 
 /// Signed area of a ring (counter-clockwise positive).
-fn area(ring: &[V2]) -> f64 {
+pub(crate) fn area(ring: &[V2]) -> f64 {
     (0..ring.len())
         .map(|k| cross2(ring[k], ring[(k + 1) % ring.len()]))
         .sum::<f64>()
@@ -910,6 +910,23 @@ fn inside_parts(a: V2, b: V2, edges: &[(V2, V2)]) -> Vec<[V2; 2]> {
     out
 }
 
+/// Bend lines run where the material is: they stop at holes and notches.
+pub(crate) fn clip_lines(blank: &mut Blank) {
+    let mut edges: Vec<(V2, V2)> = Vec::new();
+    for c in std::iter::once(&blank.outer).chain(&blank.inner) {
+        let ring = c.points();
+        edges.extend((0..ring.len()).map(|k| (ring[k], ring[(k + 1) % ring.len()])));
+    }
+    for bend in &mut blank.bends {
+        for lines in [&mut bend.lines, &mut bend.tangents] {
+            *lines = lines
+                .iter()
+                .flat_map(|[a, b]| inside_parts(*a, *b, &edges))
+                .collect();
+        }
+    }
+}
+
 /// Whether a ring runs across itself.
 fn crosses_itself(ring: &[V2]) -> bool {
     let n = ring.len();
@@ -1227,23 +1244,7 @@ fn walk(
         );
     }
 
-    // Bend lines run where the material is: they stop at holes and notches.
-    let mut edges: Vec<(V2, V2)> = Vec::new();
-    for c in std::iter::once(&outer).chain(&inner) {
-        let ring = c.points();
-        edges.extend((0..ring.len()).map(|k| (ring[k], ring[(k + 1) % ring.len()])));
-    }
-    let clip = |lines: &[[V2; 2]]| -> Vec<[V2; 2]> {
-        lines
-            .iter()
-            .flat_map(|[a, b]| inside_parts(*a, *b, &edges))
-            .collect()
-    };
     let mut bends = walk.bends;
-    for bend in &mut bends {
-        bend.lines = clip(&bend.lines);
-        bend.tangents = clip(&bend.tangents);
-    }
     let sharp = bends.iter().filter(|b| b.sharp).count();
     if sharp > 0 {
         warnings.push(format!(
@@ -1270,7 +1271,7 @@ fn walk(
             *line = line.map(|p| add2(p, by));
         }
     }
-    Ok(Blank {
+    let mut blank = Blank {
         thickness,
         outer,
         inner,
@@ -1278,7 +1279,9 @@ fn walk(
         size: sub2(hi, lo),
         area: total,
         warnings,
-    })
+    };
+    clip_lines(&mut blank);
+    Ok(blank)
 }
 
 #[cfg(test)]
