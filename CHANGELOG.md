@@ -7,6 +7,7 @@
   `CUT_INNER`), stops bend lines at holes and notches, and gives the same size
   as `SM_FLAT` for the same part. Sharp corners take the shop's inside radius.
   Parts that cannot be laid flat are refused with the reason.
+- New ribbon icons that follow the light and dark themes.
 - Needs plugin API 82 (`solid.boundary@1`).
 
 ## 0.1.0
