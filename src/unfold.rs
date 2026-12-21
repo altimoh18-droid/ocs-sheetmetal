@@ -137,6 +137,9 @@ pub struct Blank {
     pub size: V2,
     /// Area of the blank, cut-outs taken off.
     pub area: f64,
+    /// The box round the bent part, to its outside: the longer and the
+    /// shorter side along the largest flat, and the height over it.
+    pub finished: V3,
     pub warnings: Vec<String>,
 }
 
@@ -975,6 +978,31 @@ pub fn thickness(solid: &Solid) -> Result<f64, String> {
     sheet_of(solid).map(|(t, _)| t)
 }
 
+/// The box round the bent part, lying on its largest flat and turned the way
+/// it takes the least room there.
+fn finished(solid: &Solid, base: usize) -> V3 {
+    let (_, normal) = solid.plane(base).expect("the base is flat");
+    let points: Vec<V3> = solid.edges.iter().flat_map(|e| e.points()).collect();
+    let extent = |d: V3| {
+        let (low, high) = points.iter().fold((f64::MAX, f64::MIN), |(l, h), p| {
+            let x = dot(*p, d);
+            (l.min(x), h.max(x))
+        });
+        high - low
+    };
+    let sides = solid.faces[base].loops.iter().flatten();
+    let [a, b] = sides
+        .filter_map(|side| solid.straight(side.edge))
+        .map(|u| [extent(u), extent(unit(cross(normal, u)))])
+        .min_by(|p, q| (p[0] * p[1]).total_cmp(&(q[0] * q[1])))
+        .unwrap_or_else(|| {
+            let any = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+            let u = unit(cross(normal, any[usize::from(normal[0].abs() >= 0.8)]));
+            [extent(u), extent(unit(cross(normal, u)))]
+        });
+    [a.max(b), a.min(b), extent(normal)]
+}
+
 /// The blank of `solid`. `radius` is the inside radius sharp corners are bent
 /// with. The blank is seen from the side most bends go up on, or from the
 /// other one with `flip`.
@@ -1278,6 +1306,7 @@ fn walk(
         bends,
         size: sub2(hi, lo),
         area: total,
+        finished: finished(solid, base),
         warnings,
     };
     clip_lines(&mut blank);

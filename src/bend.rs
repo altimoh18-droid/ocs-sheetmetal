@@ -8,7 +8,7 @@
 //! `allowance / (π/2)` gives `K = (neutral - r) / t`), so they scale to other
 //! angles with the same neutral surface.
 
-use crate::table::{self, short, BendTablePreset, BendTableRow, BendTableValues};
+use crate::table::{self, short, BendTableRow, BendTableValues};
 
 /// How a fold's developed length is worked out.
 #[derive(Debug, Clone, PartialEq)]
@@ -19,7 +19,7 @@ pub enum Method {
     Allowance90(f64),
     /// A measured bend deduction of a 90° fold.
     Deduction90(f64),
-    /// A bend table: a shipped one (by id) or the shop's own rows.
+    /// A bend table: the shipped one or the shop's own rows.
     Table {
         name: String,
         values: BendTableValues,
@@ -28,13 +28,13 @@ pub enum Method {
 }
 
 impl Method {
-    /// A shipped table by id.
-    pub fn preset(id: &str) -> Option<Method> {
-        BendTablePreset::find(id).map(|p| Method::Table {
-            name: p.label.to_string(),
+    /// The shipped table.
+    pub fn din6935() -> Method {
+        Method::Table {
+            name: "DIN 6935".to_string(),
             values: BendTableValues::Allowance,
-            rows: p.rows(),
-        })
+            rows: table::din6935_rows(),
+        }
     }
 
     /// A short name of the method, for notes and the command line.
@@ -217,7 +217,7 @@ mod tests {
 
     #[test]
     fn a_shipped_table_gives_the_din_figure() {
-        let m = Method::preset("stainless_steel").unwrap();
+        let m = Method::din6935();
         let f = fold(&m, 1.5, 1.5, 90.0).unwrap();
         // r/t = 1: k_DIN 0.65, K 0.325.
         assert!((f.k_factor - 0.325).abs() < 1e-3, "{}", f.k_factor);

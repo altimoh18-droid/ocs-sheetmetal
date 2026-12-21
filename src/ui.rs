@@ -12,6 +12,7 @@ use ocs_plugin_api::host::{CommandStep, Handle, InteractiveCommand, PreviewWire}
 
 use crate::bend::fold;
 use crate::draw;
+use crate::material::MATERIALS;
 use crate::profile::{develop, FlatPattern, Reference, Vertex};
 use crate::relief::{relieve, Shape};
 use crate::settings::{self, Settings, METHODS, M_ALLOWANCE, M_DEDUCTION, M_KFACTOR, M_TABLE};
@@ -59,8 +60,14 @@ fn sheet_rows(s: &Settings) -> Vec<DialogRow> {
     vec![
         heading("Sheet"),
         DialogRow::single(DialogControl::Choice {
+            id: "material".into(),
+            label: "Material".into(),
+            options: MATERIALS.iter().map(|m| m.label.to_string()).collect(),
+            default_index: s.material,
+        }),
+        DialogRow::single(DialogControl::Choice {
             id: "method".into(),
-            label: "Material / bend method".into(),
+            label: "Bend method".into(),
             options: METHODS.iter().map(|m| m.to_string()).collect(),
             default_index: s.method,
         }),
@@ -117,8 +124,13 @@ fn with_sheet_extras(mut dialog: DialogDef, s: &Settings) -> DialogDef {
         .insert("table".into(), "Choose a CSV file…".into());
     let tips = [
         (
+            "material",
+            "Gives the blank's weight and warns when the inside radius is smaller than is \
+             published for this grade and thickness.",
+        ),
+        (
             "method",
-            "The DIN 6935 tables are starting values for air bending. For exact blanks, \
+            "The DIN 6935 table gives starting values for air bending. For exact blanks, \
              measure a test bend on your own press brake and use a measured value or your own \
              table.",
         ),
@@ -243,8 +255,8 @@ fn calc_results(s: &Settings) -> [String; 6] {
                 short(180.0 - f.angle_deg),
                 short(f.neutral_radius())
             );
-            if f.thickness > 0.0 && f.radius < f.thickness * 0.5 {
-                note.push_str(" A radius under half the thickness may crack the outside.");
+            if let Some(w) = s.material().warning(f.thickness, f.radius) {
+                note.push_str(&format!("\n{}", check(&w)));
             }
             [
                 format!("Bend allowance (BA): {} mm", short(f.allowance)),
@@ -375,11 +387,25 @@ fn flat_of(vertices: &[Vertex], closed: bool, s: &Settings) -> Result<FlatPatter
     develop(vertices, closed, &s.sheet()?)
 }
 
-fn flat_results(vertices: &[Vertex], closed: bool, s: &Settings) -> (String, String) {
+const FLAT_LABELS: [&str; 3] = ["r_flat", "r_finished", "r_detail"];
+
+/// The warnings for the radii of a part's bends, each once.
+fn radius_warnings(s: &Settings, t: f64, radii: impl Iterator<Item = f64>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for w in radii.filter_map(|r| s.material().warning(t, r)) {
+        let w = check(&w);
+        if !out.contains(&w) {
+            out.push(w);
+        }
+    }
+    out
+}
+
+fn flat_results(vertices: &[Vertex], closed: bool, s: &Settings) -> [String; 3] {
     match flat_of(vertices, closed, s) {
         Ok(flat) => {
             let flanges: Vec<String> = flat.flanges.iter().map(|f| short(*f)).collect();
-            let bends = if flat.bends.is_empty() {
+            let mut bends = if flat.bends.is_empty() {
                 "No bends: the profile is straight.".to_string()
             } else {
                 let list: Vec<String> = flat
@@ -403,7 +429,11 @@ fn flat_results(vertices: &[Vertex], closed: bool, s: &Settings) -> (String, Str
                     bas.join(" / ")
                 )
             };
-            (
+            let radii = flat.bends.iter().map(|b| b.fold.radius);
+            for w in radius_warnings(s, s.thickness, radii) {
+                bends.push_str(&format!("\n{w}"));
+            }
+            [
                 format!(
                     "Flat blank: {} × {} mm{}",
                     short(flat.length),
@@ -412,15 +442,17 @@ fn flat_results(vertices: &[Vertex], closed: bool, s: &Settings) -> (String, Str
                         .map(|kg| format!(", {} kg", short(kg)))
                         .unwrap_or_default()
                 ),
+                flat.finished_text(s.width, "×")
+                    .map(|sizes| format!("Finished part: {sizes}"))
+                    .unwrap_or_default(),
                 bends,
-            )
+            ]
         }
-        Err(e) => ("Flat blank: —".to_string(), check(&e)),
+        Err(e) => ["Flat blank: —".to_string(), String::new(), check(&e)],
     }
 }
 
 pub fn flat_dialog(vertices: &[Vertex], closed: bool, about: &str, s: &Settings) -> DialogDef {
-    let (length, detail) = flat_results(vertices, closed, s);
     let mut dialog = DialogDef::new("Sheet Metal: Flat Pattern")
         .submit_label("Place blank")
         .cancel_label("Cancel")
@@ -468,9 +500,10 @@ pub fn flat_dialog(vertices: &[Vertex], closed: bool, about: &str, s: &Settings)
                 default: s.tangents,
             },
         ]))
-        .with_row(heading("Result"))
-        .with_row(label("r_flat", length))
-        .with_row(label("r_detail", detail));
+        .with_row(heading("Result"));
+    for (id, value) in FLAT_LABELS.iter().zip(flat_results(vertices, closed, s)) {
+        dialog = dialog.with_row(label(id, value));
+    }
     dialog.tooltips.insert(
         "reference".into(),
         "Outside: the polyline is drawn to the outside of each bend (outside dimensions). \
@@ -544,11 +577,12 @@ impl InteractiveCommand for FlatCommand {
         match flat_of(&self.vertices, self.closed, &self.settings) {
             Ok(_) if is_submit => DialogActionResponse::Submit,
             _ => {
-                let (length, detail) = flat_results(&self.vertices, self.closed, &self.settings);
+                let results = flat_results(&self.vertices, self.closed, &self.settings);
                 let mut out = HashMap::new();
                 enabled_updates(&self.settings, &mut out);
-                out.insert("r_flat".into(), text(length));
-                out.insert("r_detail".into(), text(detail));
+                for (id, value) in FLAT_LABELS.iter().zip(results) {
+                    out.insert(id.to_string(), text(value));
+                }
                 DialogActionResponse::UpdateValues(out)
             }
         }
@@ -620,9 +654,9 @@ fn blank_of(solid: &Solid, s: &Settings, flip: bool) -> Result<Blank, String> {
     Ok(blank)
 }
 
-const UNFOLD_LABELS: [&str; 3] = ["r_blank", "r_bends", "r_warn"];
+const UNFOLD_LABELS: [&str; 4] = ["r_blank", "r_finished", "r_bends", "r_warn"];
 
-fn unfold_results(blank: &Result<Blank, String>, s: &Settings) -> [String; 3] {
+fn unfold_results(blank: &Result<Blank, String>, s: &Settings) -> [String; 4] {
     match blank {
         Ok(b) => {
             let bends: Vec<String> = b
@@ -651,6 +685,12 @@ fn unfold_results(blank: &Result<Blank, String>, s: &Settings) -> [String; 3] {
                         .unwrap_or_default()
                 ),
                 if bends.is_empty() {
+                    String::new()
+                } else {
+                    let [l, w, h] = b.finished.map(short);
+                    format!("Finished part: {l} × {w} × {h} mm outside")
+                },
+                if bends.is_empty() {
                     "No bends: the part is flat.".to_string()
                 } else {
                     format!("Bends: {}", bends.join(", "))
@@ -658,11 +698,21 @@ fn unfold_results(blank: &Result<Blank, String>, s: &Settings) -> [String; 3] {
                 b.warnings
                     .iter()
                     .map(|w| check(w))
+                    .chain(radius_warnings(
+                        s,
+                        b.thickness,
+                        b.bends.iter().map(|b| b.fold.radius),
+                    ))
                     .collect::<Vec<_>>()
                     .join("\n"),
             ]
         }
-        Err(e) => ["Blank: —".to_string(), check(e), String::new()],
+        Err(e) => [
+            "Blank: —".to_string(),
+            String::new(),
+            check(e),
+            String::new(),
+        ],
     }
 }
 
@@ -867,8 +917,9 @@ impl InteractiveCommand for UnfoldCommand {
                     notes: self.settings.notes,
                     tangents: self.settings.tangents,
                     sheet: format!(
-                        "t {} mm, {method}{}",
+                        "t {} mm, {}, {method}{}",
                         short(self.thickness),
+                        self.settings.material().label,
                         self.settings
                             .weight(blank.area)
                             .map(|kg| format!(", {} kg", short(kg)))
@@ -1079,9 +1130,20 @@ mod tests {
         let r = c.on_dialog_action(event("thickness", "change", DialogValue::Number(1.5)));
         let t = label_text(&r, "r_flat");
         assert!(
-            t.starts_with("Flat blank: ") && t.ends_with("× 300 mm"),
+            t.starts_with("Flat blank: ") && t.contains("× 300 mm, ") && t.ends_with(" kg"),
             "{t}"
         );
+        assert_eq!(
+            label_text(&r, "r_finished"),
+            "Finished part: 50 × 100 × 50 mm outside, 300 mm wide"
+        );
+        // A hard temper bent too tight is warned of.
+        let hard = DialogValue::Choice {
+            index: crate::material::find("al6063_t6").unwrap(),
+            text: String::new(),
+        };
+        let r = c.on_dialog_action(event("material", "change", hard));
+        assert!(label_text(&r, "r_detail").contains("may crack 1.5 mm Aluminium 6063-T6"));
         // An unfinished number is named, not a crash.
         let r = c.on_dialog_action(event("radius", "change", DialogValue::Text("".into())));
         assert!(label_text(&r, "r_detail").contains("inside radius"));
@@ -1112,6 +1174,7 @@ mod tests {
                 "CUT_OUTER",
                 "BEND_UP",
                 "BEND_UP",
+                "BEND_NOTES",
                 "BEND_NOTES",
                 "BEND_NOTES",
                 "BEND_NOTES"

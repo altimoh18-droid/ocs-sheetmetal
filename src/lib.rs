@@ -18,6 +18,7 @@
 pub mod bend;
 pub mod draw;
 pub mod dxf;
+pub mod material;
 pub mod profile;
 pub mod relief;
 pub mod settings;
@@ -33,6 +34,7 @@ use ocs_plugin_api::manifest::{ApiVersion, PluginManifest};
 use ocs_plugin_api::ribbon::{CadModule, IconKind, ModuleEvent, RibbonGroup, RibbonItem, ToolDef};
 
 use crate::bend::{fold, Method};
+use crate::material::{Material, MATERIALS};
 use crate::profile::{develop, profile_from_legs, Reference, Sheet, Vertex};
 use crate::solid::Solid;
 use crate::table::{short, write_csv};
@@ -394,11 +396,15 @@ fn table_command(host: &mut dyn HostApi) {
     let Method::Table { name, values, rows } = method else {
         host.push_error(
             "Sheet Metal: the sheet settings use a single K-factor or measured value, not a \
-             table. Choose a material table in SM_SETTINGS to write it out and edit it.",
+             table. Choose the DIN 6935 table in SM_SETTINGS to write it out and edit it.",
         );
         return;
     };
-    let file = format!("{}.csv", name.to_lowercase().replace([' ', '(', ')'], "_"));
+    let name = format!("{} {name}", s.material().label);
+    let file = name
+        .to_lowercase()
+        .replace(|c: char| !c.is_ascii_alphanumeric(), "_");
+    let file = format!("{file}.csv");
     let dialog = DialogDef::new("Sheet Metal: Save Bend Table")
         .submit_label("Save")
         .with_row(DialogRow::single(DialogControl::InfoText {
@@ -446,20 +452,46 @@ fn chosen_path(values: &std::collections::HashMap<String, DialogValue>) -> Optio
 
 // ── AI tools ────────────────────────────────────────────────────────────────
 
+/// The `material` argument, mild steel without one. Before materials and
+/// methods were told apart, `method` named the material.
+fn material_arg(args: &serde_json::Value) -> Result<&'static Material, String> {
+    let named = args["material"].as_str();
+    let id = named.or_else(|| {
+        args["method"]
+            .as_str()
+            .filter(|id| material::find(id).is_some())
+    });
+    let id = id.unwrap_or("steel");
+    material::find(id)
+        .map(|i| &MATERIALS[i])
+        .ok_or_else(|| format!("unknown material '{id}': use one of {}", material_ids(", ")))
+}
+
+fn material_ids(between: &str) -> String {
+    let ids: Vec<&str> = MATERIALS.iter().map(|m| m.id).collect();
+    ids.join(between)
+}
+
 fn method_arg(args: &serde_json::Value) -> Result<Method, String> {
-    match args["method"].as_str().unwrap_or("steel") {
+    match args["method"].as_str().unwrap_or("din6935") {
+        "din6935" => Ok(Method::din6935()),
         "k_factor" => Ok(Method::KFactor(
             args["k_factor"]
                 .as_f64()
                 .ok_or("method k_factor needs k_factor")?,
         )),
-        id => Method::preset(id).ok_or_else(|| {
-            format!("unknown method '{id}': use steel, galvanised, ss304, ss316, ss430, aluminium, brass, copper or k_factor")
-        }),
+        id if material::find(id).is_some() => Ok(Method::din6935()),
+        id => Err(format!("unknown method '{id}': use din6935 or k_factor")),
     }
 }
 
-const METHOD_SCHEMA: &str = r#""method":{"type":"string","enum":["steel","galvanised","ss304","ss316","ss430","aluminium","brass","copper","k_factor"],"description":"Material table (DIN 6935 starting values) or a K-factor. Default steel."},"k_factor":{"type":"number","description":"Neutral surface position, 0 to 1, for method k_factor."}"#;
+/// The schema of the arguments every AI tool takes for the sheet.
+fn sheet_schema() -> String {
+    format!(
+        r#""material":{{"type":"string","enum":["{}"],"description":"For the radius warning. Default steel (mild)."}},"method":{{"type":"string","enum":["din6935","k_factor"],"description":"DIN 6935 table (starting values, the default) or a K-factor."}},"k_factor":{{"type":"number","description":"Neutral surface position, 0 to 1, for method k_factor."}}"#,
+        material_ids("\",\"")
+    )
+}
 
 fn fold_json(f: &bend::Fold) -> serde_json::Value {
     serde_json::json!({
@@ -515,7 +547,8 @@ impl BuiltinPlugin for SheetMetalPlugin {
                               sheet metal bend (mm, degrees bent: 90 is a right angle)."
                     .into(),
                 input_schema: format!(
-                    r#"{{"type":"object","properties":{{"thickness":{{"type":"number"}},"radius":{{"type":"number","description":"Inside bend radius"}},"angle":{{"type":"number","description":"Degrees bent"}},{METHOD_SCHEMA}}},"required":["thickness","radius","angle"],"additionalProperties":false}}"#
+                    r#"{{"type":"object","properties":{{"thickness":{{"type":"number"}},"radius":{{"type":"number","description":"Inside bend radius"}},"angle":{{"type":"number","description":"Degrees bent"}},{}}},"required":["thickness","radius","angle"],"additionalProperties":false}}"#,
+                    sheet_schema()
                 ),
             },
             PluginTool {
@@ -526,7 +559,8 @@ impl BuiltinPlugin for SheetMetalPlugin {
                               of the sheet as `reference` says; sharp corners use `radius`."
                     .into(),
                 input_schema: format!(
-                    r#"{{"type":"object","properties":{{"legs":{{"type":"array","items":{{"type":"number"}}}},"angles":{{"type":"array","items":{{"type":"number"}}}},"thickness":{{"type":"number"}},"radius":{{"type":"number"}},"reference":{{"type":"string","enum":["outside","inside","centre"]}},{METHOD_SCHEMA}}},"required":["legs","angles","thickness","radius"],"additionalProperties":false}}"#
+                    r#"{{"type":"object","properties":{{"legs":{{"type":"array","items":{{"type":"number"}}}},"angles":{{"type":"array","items":{{"type":"number"}}}},"thickness":{{"type":"number"}},"radius":{{"type":"number"}},"reference":{{"type":"string","enum":["outside","inside","centre"]}},{}}},"required":["legs","angles","thickness","radius"],"additionalProperties":false}}"#,
+                    sheet_schema()
                 ),
             },
         ]
@@ -554,7 +588,9 @@ fn run_tool(name: &str, arguments: &str) -> Result<String, String> {
                 num("radius")?,
                 num("angle")?,
             )?;
-            Ok(fold_json(&f).to_string())
+            let mut out = fold_json(&f);
+            out["radius_warning"] = material_arg(&args)?.warning(f.thickness, f.radius).into();
+            Ok(out.to_string())
         }
         "flat_length" => {
             let list = |key: &str| -> Result<Vec<f64>, String> {
@@ -575,9 +611,15 @@ fn run_tool(name: &str, arguments: &str) -> Result<String, String> {
                 reference,
             };
             let flat = develop(&vertices, false, &sheet)?;
+            let grade = material_arg(&args)?;
             Ok(serde_json::json!({
                 "flat_length_mm": flat.length,
                 "flanges_mm": flat.flanges,
+                "finished_outside_mm": flat.finished,
+                "radius_warning": flat
+                    .bends
+                    .iter()
+                    .find_map(|b| grade.warning(b.fold.thickness, b.fold.radius)),
                 "bends": flat.bends.iter().map(|b| serde_json::json!({
                     "number": b.number,
                     "direction": if b.up { "up" } else { "down" },
@@ -645,6 +687,14 @@ mod tests {
         )
         .unwrap();
         assert!((v["k_factor"].as_f64().unwrap() - 0.325).abs() < 1e-3);
+        let hard = r#"{"thickness":3,"radius":3,"angle":90,"material":"al6063_t6"}"#;
+        assert!(run_tool("bend_calc", hard).unwrap().contains("may crack"));
+        // The way 0.1.0 named a material.
+        run_tool(
+            "bend_calc",
+            r#"{"thickness":2,"radius":2,"angle":90,"method":"aluminium"}"#,
+        )
+        .unwrap();
         assert!(run_tool("bend_calc", r#"{"thickness":2}"#)
             .unwrap_err()
             .contains("radius"));

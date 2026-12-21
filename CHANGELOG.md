@@ -10,8 +10,11 @@
 - Relief cuts in `SM_UNFOLD`: square or round, at the ends of a bend beside
   flat material and in corners where two bends meet.
 - `SM_EXPORT`: writes only the flat blanks as DXF files, each from 0,0 in mm.
-- More materials (galvanised steel, stainless steel 304, 316 and 430, brass,
-  copper) and sheet from 0.4 to 12 mm; the blank's weight in kg.
+- Material and bend method are chosen apart. 52 materials by grade and temper
+  (steel, stainless steel, aluminium such as 5052-H32 and 6063-T6, brass,
+  copper), the blank's weight in kg with every method, and a warning when a
+  bend is tighter than published for the grade. Sheet from 0.4 to 12 mm.
+- The finished sizes of the bent part, beside the blank's and in the notes.
 - Fixed: `SM_SETTINGS` and `SM_TABLE` did not keep what was filled in.
 - New ribbon icons that follow the light and dark themes.
 - Needs plugin API 82 (`solid.boundary@1`).

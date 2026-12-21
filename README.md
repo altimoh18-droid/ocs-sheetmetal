@@ -73,16 +73,38 @@ is selected, each into a DXF file of its own: the outline, the holes and (if
 wanted) the bend lines, with the lower-left corner at 0,0, in millimetres.
 Dimensions, notes and 3D parts stay out. The files are DXF 2000.
 
+## Materials
+
+The material is chosen apart from the bend method. It gives the blank's weight
+and a warning when a bend is tighter than published for that grade:
+
+- **Steel:** mild, DC01, DC04, S235JR, S275JR, S355JR, A36, S355MC, S420MC,
+  S500MC, S700MC, DX51D (GI), SECC (EG), Corten, Hardox 400 and 450
+- **Stainless steel:** 201, 304, 304L, 310S, 316, 316L, 321, 409, 430, 2205
+- **Aluminium:** 1050-H14, 1100-O and H14, 2024-T3, 3003-O and H14, 3105-H14,
+  5005-H34, 5052-O, H32 and H34, 5083-H111, 5086-H32, 5754-H111 and H22,
+  6061-O, T4 and T6, 6063-T5 and T6, 6082-T6, 7075-T6
+- **Brass** and **copper**
+
+The smallest radii come from the Aluminum Association's table, EN 10025-2
+(along the grain) and mill or supplier data; the warning names which. Grades
+without a published value here (stainless steel, for example) are only warned
+of below half the thickness. For 6063-T6 the published guides differ, so the
+warning starts at 3 × the thickness. Hard tempers need a test bend first.
+
+## Finished sizes
+
+`SM_FLAT` and `SM_UNFOLD` show the bent part's sizes, to its outside, beside
+the blank's, and write them under the blank with the bend notes.
+
 ## How bends are worked out
 
 Choose one in the settings:
 
-- **A material (DIN 6935 table):** mild and galvanised steel, stainless steel
-  304, 316 and 430, aluminium, brass, copper. Starting values for air bending
-  from the DIN 6935 correction factor, for 0.4 to 12 mm sheet and 0.4 to 25 mm
-  radii, linear between rows. The factor knows the radius and the thickness,
-  not the material, so the materials start equal and differ in the weight
-  shown; measured values tell them apart.
+- **DIN 6935 table:** starting values for air bending from the DIN 6935
+  correction factor, for 0.4 to 12 mm sheet and 0.4 to 25 mm radii, linear
+  between rows. The factor knows the radius and the thickness, not the
+  material; measured values tell materials apart.
 - **K-factor:** your own K (0.33 to 0.45 is usual for air bending).
 - **Measured bend allowance or deduction (90°):** from a test piece bent on
   your press brake; other angles follow from the same neutral surface.

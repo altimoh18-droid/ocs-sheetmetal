@@ -9,57 +9,56 @@ use std::sync::Mutex;
 use ocs_plugin_api::dialog::DialogValue;
 
 use crate::bend::Method;
+use crate::material::{self, Material, MATERIALS};
 use crate::profile::{Reference, Sheet};
 use crate::relief::{Relief, Shape};
-use crate::table::{self, short, BEND_TABLE_PRESETS};
+use crate::table::{self, short};
 
 /// The ways to give a fold's allowance, in the order the dialogs list them:
-/// the shipped tables, then the shop's own values.
-pub const METHODS: [&str; 12] = [
-    "Steel (mild): DIN 6935 table",
-    "Galvanised steel: DIN 6935 table",
-    "Stainless steel 304: DIN 6935 table",
-    "Stainless steel 316: DIN 6935 table",
-    "Stainless steel 430: DIN 6935 table",
-    "Aluminium: DIN 6935 table",
-    "Brass: DIN 6935 table",
-    "Copper: DIN 6935 table",
+/// the shipped table, then the shop's own values.
+pub const METHODS: [&str; 5] = [
+    "DIN 6935 table (starting values)",
     "K-factor",
     "Measured bend allowance (90°)",
     "Measured bend deduction (90°)",
     "My bend table (CSV file)",
 ];
-pub const M_KFACTOR: usize = 8;
-pub const M_ALLOWANCE: usize = 9;
-pub const M_DEDUCTION: usize = 10;
-pub const M_TABLE: usize = 11;
+pub const M_DIN: usize = 0;
+pub const M_KFACTOR: usize = 1;
+pub const M_ALLOWANCE: usize = 2;
+pub const M_DEDUCTION: usize = 3;
+pub const M_TABLE: usize = 4;
 
-/// The name a method is saved under, so new materials do not shift it.
-fn method_key(method: usize) -> &'static str {
-    match method {
-        M_KFACTOR => "k_factor",
-        M_ALLOWANCE => "allowance_90",
-        M_DEDUCTION => "deduction_90",
-        M_TABLE => "table",
-        i => BEND_TABLE_PRESETS[i].id,
+/// The names the methods are saved under.
+const METHOD_KEYS: [&str; 5] = [
+    "din6935",
+    "k_factor",
+    "allowance_90",
+    "deduction_90",
+    "table",
+];
+
+/// The method and the material a saved `method` line stands for. Before the
+/// two were told apart, a material stood for the DIN table; 0.1.0 saved its
+/// place in a list.
+fn method_of(text: &str) -> Option<(usize, Option<usize>)> {
+    if let Some(m) = METHOD_KEYS.iter().position(|k| *k == text) {
+        return Some((m, None));
     }
-}
-
-fn method_of(text: &str) -> Option<usize> {
-    // Up to 0.1.0 the place in that version's list was saved.
     if let Ok(old) = text.parse::<usize>() {
-        let id = ["steel", "ss304", "aluminium"].get(old);
-        return Some(match id {
-            Some(id) => BEND_TABLE_PRESETS.iter().position(|p| p.id == *id)?,
-            None => (M_KFACTOR + old - 3).min(M_TABLE),
+        return Some(match ["steel", "ss304", "aluminium"].get(old) {
+            Some(id) => (M_DIN, material::find(id)),
+            None => ((M_KFACTOR + old - 3).min(M_TABLE), None),
         });
     }
-    (0..METHODS.len()).find(|m| method_key(*m) == text)
+    material::find(text).map(|m| (M_DIN, Some(m)))
 }
 
 /// What the user last chose.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
+    /// Its place in [`MATERIALS`].
+    pub material: usize,
     pub method: usize,
     pub k: f64,
     pub measured: f64,
@@ -81,7 +80,8 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
-            method: 0,
+            material: 0,
+            method: M_DIN,
             k: 0.33,
             measured: 0.0,
             table_path: String::new(),
@@ -102,9 +102,7 @@ impl Settings {
     /// The method the settings name, with a CSV table read from its file.
     pub fn method(&self) -> Result<Method, String> {
         match self.method {
-            i if i < BEND_TABLE_PRESETS.len() => {
-                Ok(Method::preset(BEND_TABLE_PRESETS[i].id).expect("shipped table ids are known"))
-            }
+            M_DIN => Ok(Method::din6935()),
             M_KFACTOR => Ok(Method::KFactor(self.k)),
             M_ALLOWANCE => Ok(Method::Allowance90(self.measured)),
             M_DEDUCTION => Ok(Method::Deduction90(self.measured)),
@@ -134,10 +132,13 @@ impl Settings {
         })
     }
 
-    /// What `area` (mm²) of the sheet weighs, kg; `None` when no material is
-    /// chosen, only a way to work out bends.
+    pub fn material(&self) -> &'static Material {
+        &MATERIALS[self.material]
+    }
+
+    /// What `area` (mm²) of the sheet weighs, kg.
     pub fn weight(&self, area: f64) -> Option<f64> {
-        let kg = area * self.thickness * BEND_TABLE_PRESETS.get(self.method)?.density * 1e-6;
+        let kg = area * self.thickness * self.material().density * 1e-6;
         kg.is_finite().then_some(kg)
     }
 
@@ -168,6 +169,9 @@ impl Settings {
             Some(DialogValue::Bool(b)) => Some(*b),
             _ => None,
         };
+        if let Some(i) = choice("material") {
+            self.material = i.min(MATERIALS.len() - 1);
+        }
         if let Some(i) = choice("method") {
             self.method = i.min(METHODS.len() - 1);
         }
@@ -213,19 +217,21 @@ impl Settings {
             Err(_) => METHODS[self.method].to_string(),
         };
         format!(
-            "t {} mm, R {} mm, {}",
+            "t {} mm, R {} mm, {}, {}",
             short(self.thickness),
             short(self.radius),
+            self.material().label,
             method
         )
     }
 
     fn to_text(&self) -> String {
         format!(
-            "method={}\nk={}\nmeasured={}\ntable={}\nthickness={}\nradius={}\nreference={}\n\
+            "method={}\nmaterial={}\nk={}\nmeasured={}\ntable={}\nthickness={}\nradius={}\nreference={}\n\
              width={}\nnotes={}\ntangents={}\nangle={}\nincluded={}\nrelief={}\n\
              relief_width={}\nrelief_depth={}\n",
-            method_key(self.method),
+            METHOD_KEYS[self.method],
+            self.material().id,
             self.k,
             self.measured,
             self.table_path,
@@ -258,8 +264,12 @@ impl Settings {
             };
             match key.trim() {
                 "method" => {
-                    s.method = method_of(value.trim()).unwrap_or(s.method);
+                    if let Some((method, material)) = method_of(value.trim()) {
+                        s.method = method;
+                        s.material = material.unwrap_or(s.material);
+                    }
                 }
+                "material" => s.material = material::find(value.trim()).unwrap_or(s.material),
                 "k" => num(&mut s.k),
                 "measured" => num(&mut s.measured),
                 "table" => s.table_path = value.to_string(),
@@ -351,6 +361,7 @@ mod tests {
     #[test]
     fn settings_round_trip_as_text() {
         let s = Settings {
+            material: material::find("al6063_t6").unwrap(),
             method: M_TABLE,
             table_path: "C:\\Shop\\press brake.csv".into(),
             reference: Reference::Centre,
@@ -361,35 +372,32 @@ mod tests {
     }
 
     #[test]
-    fn the_methods_keep_their_names_across_versions() {
-        for (m, label) in METHODS.iter().enumerate() {
-            assert_eq!(method_of(method_key(m)), Some(m));
-            if let Some(p) = BEND_TABLE_PRESETS.get(m) {
-                assert!(label.starts_with(p.label), "{label}");
-            }
-        }
-        // Settings saved by 0.1.0.
-        let old = |n: &str| METHODS[Settings::from_text(&format!("method={n}\n")).method];
-        assert!(old("0").starts_with("Steel (mild)"));
-        assert!(old("1").starts_with("Stainless steel 304"));
-        assert!(old("2").starts_with("Aluminium"));
-        assert_eq!(old("3"), "K-factor");
-        assert_eq!(old("6"), "My bend table (CSV file)");
+    fn older_settings_keep_their_meaning() {
+        let old = |n: &str| {
+            let s = Settings::from_text(&format!("method={n}\n"));
+            (METHODS[s.method], s.material().id)
+        };
+        // Saved by 0.1.0.
+        assert_eq!(old("0"), (METHODS[M_DIN], "steel"));
+        assert_eq!(old("1"), (METHODS[M_DIN], "ss304"));
+        assert_eq!(old("2"), (METHODS[M_DIN], "aluminium"));
+        assert_eq!(old("3").0, "K-factor");
+        assert_eq!(old("6").0, "My bend table (CSV file)");
+        // Saved by the 0.2.0 test build.
+        assert_eq!(old("ss316"), (METHODS[M_DIN], "ss316"));
+        assert_eq!(old("k_factor").0, "K-factor");
     }
 
     #[test]
-    fn a_blank_weighs_its_material() {
-        let ss316 = Settings {
-            method: method_of("ss316").unwrap(),
+    fn a_blank_weighs_its_material_whatever_the_method() {
+        let of = |id: &str, method| Settings {
+            material: material::find(id).unwrap(),
+            method,
             ..Settings::default()
         };
-        // 1 m² of 2 mm 316.
-        assert!((ss316.weight(1e6).unwrap() - 16.0).abs() < 1e-9);
-        let k = Settings {
-            method: M_KFACTOR,
-            ..Settings::default()
-        };
-        assert_eq!(k.weight(1e6), None);
+        // 1 m² of 2 mm sheet.
+        assert!((of("ss316", M_DIN).weight(1e6).unwrap() - 16.0).abs() < 1e-9);
+        assert!((of("al6063_t6", M_KFACTOR).weight(1e6).unwrap() - 5.38).abs() < 1e-9);
     }
 
     #[test]

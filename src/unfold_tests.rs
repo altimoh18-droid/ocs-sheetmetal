@@ -17,7 +17,7 @@ fn part(name: &str) -> Solid {
 }
 
 fn steel() -> Method {
-    Method::preset("steel").unwrap()
+    Method::din6935()
 }
 
 /// What `SM_FLAT` gives for the same part from its side profile.
@@ -74,6 +74,12 @@ fn a_channel_unfolds_to_the_blank_of_its_profile() {
         blank.warnings
     );
     assert!(near(blank.area, flat * 300.0));
+    let [l, w, h] = blank.finished;
+    assert!(
+        near(l, 300.0) && near(w, 100.0) && near(h, 50.0),
+        "{:?}",
+        blank.finished
+    );
     // From the other side the bends go down and the blank keeps its size.
     let back = unfold(&part("channel"), &steel(), 9.0, true).unwrap();
     assert!(back.bends.iter().all(|b| !b.up));
@@ -248,7 +254,7 @@ fn the_blank_is_drawn_on_the_cutting_layers() {
     assert_eq!(on("CUT_INNER"), 3);
     assert_eq!(on("BEND_UP"), 2);
     assert_eq!(on("BEND_TANGENT"), 4);
-    assert_eq!(on("BEND_NOTES"), 3);
+    assert_eq!(on("BEND_NOTES"), 4);
     assert_eq!(
         drawn.iter().filter(|e| matches!(e, E::Circle(_))).count(),
         2

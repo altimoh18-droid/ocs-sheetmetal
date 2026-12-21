@@ -11,7 +11,7 @@
 //
 //! Bend tables: a fold's bend allowance or bend deduction by the sheet's
 //! thickness, the inside radius and the bend angle, linear between its rows.
-//! The table's CSV form (import and export) and the tables shipped with the
+//! The table's CSV form (import and export) and the table shipped with the
 //! plugin live here too.
 
 /// What the values of a bend table are: the developed length of the fold
@@ -267,17 +267,7 @@ pub fn table_allowance(
     }
 }
 
-/// A bend table shipped with the plugin: its id, its name and its rows.
-pub struct BendTablePreset {
-    pub id: &'static str,
-    pub label: &'static str,
-    /// kg per dm³ (g per cm³).
-    pub density: f64,
-    thicknesses: &'static [f64],
-    radii: &'static [f64],
-}
-
-/// The angles of the shipped tables' rows, degrees. Their allowances grow
+/// The angles of the shipped table's rows, degrees. Their allowances grow
 /// in proportion to the angle, so rows between would add nothing.
 const PRESET_ANGLES: [f64; 3] = [5.0, 90.0, 180.0];
 
@@ -294,7 +284,7 @@ pub fn din6935_k(radius: f64, thickness: f64) -> f64 {
     }
 }
 
-/// The sheet thicknesses and inside radii of the shipped tables, mm.
+/// The sheet thicknesses and inside radii of the shipped table, mm.
 const THICKNESSES: &[f64] = &[
     0.4, 0.5, 0.6, 0.7, 0.75, 0.8, 0.9, 1.0, 1.2, 1.25, 1.5, 1.6, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0,
     8.0, 10.0, 12.0,
@@ -303,110 +293,27 @@ const RADII: &[f64] = &[
     0.4, 0.5, 0.8, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0, 16.0, 20.0, 25.0,
 ];
 
-/// The tables shipped with the plugin: starting values for air bending on a
+/// The table shipped with the plugin: starting values for air bending on a
 /// press brake, worked out by the correction factor of DIN 6935. That factor
-/// knows the radius and the thickness, not the material, so the tables of
-/// different materials start equal; measured values of one's own tooling
-/// replace them. The density is for the blank's weight.
-pub static BEND_TABLE_PRESETS: [BendTablePreset; 8] = [
-    BendTablePreset {
-        id: "steel",
-        label: "Steel (mild)",
-        density: 7.85,
-        thicknesses: THICKNESSES,
-        radii: RADII,
-    },
-    BendTablePreset {
-        id: "galvanised",
-        label: "Galvanised steel",
-        density: 7.85,
-        thicknesses: THICKNESSES,
-        radii: RADII,
-    },
-    BendTablePreset {
-        id: "ss304",
-        label: "Stainless steel 304",
-        density: 7.9,
-        thicknesses: THICKNESSES,
-        radii: RADII,
-    },
-    BendTablePreset {
-        id: "ss316",
-        label: "Stainless steel 316",
-        density: 8.0,
-        thicknesses: THICKNESSES,
-        radii: RADII,
-    },
-    BendTablePreset {
-        id: "ss430",
-        label: "Stainless steel 430",
-        density: 7.7,
-        thicknesses: THICKNESSES,
-        radii: RADII,
-    },
-    BendTablePreset {
-        id: "aluminium",
-        label: "Aluminium",
-        density: 2.7,
-        thicknesses: THICKNESSES,
-        radii: RADII,
-    },
-    BendTablePreset {
-        id: "brass",
-        label: "Brass",
-        density: 8.5,
-        thicknesses: THICKNESSES,
-        radii: RADII,
-    },
-    BendTablePreset {
-        id: "copper",
-        label: "Copper",
-        density: 8.9,
-        thicknesses: THICKNESSES,
-        radii: RADII,
-    },
-];
-
-impl BendTablePreset {
-    /// The shipped table of an id.
-    pub fn find(id: &str) -> Option<&'static BendTablePreset> {
-        // The stainless table's name before 304 and 316 were told apart.
-        let id = if id == "stainless_steel" { "ss304" } else { id };
-        BEND_TABLE_PRESETS.iter().find(|p| p.id == id)
-    }
-
-    /// The thickness range this table covers, mm.
-    pub fn thickness_range(&self) -> (f64, f64) {
-        (
-            self.thicknesses[0],
-            self.thicknesses[self.thicknesses.len() - 1],
-        )
-    }
-
-    /// The inside radius range this table covers, mm.
-    pub fn radius_range(&self) -> (f64, f64) {
-        (self.radii[0], self.radii[self.radii.len() - 1])
-    }
-
-    /// Its rows: allowances in millimetres to three decimals.
-    pub fn rows(&self) -> Vec<BendTableRow> {
-        let mut rows = Vec::new();
-        for &t in self.thicknesses {
-            for &r in self.radii {
-                let k = din6935_k(r, t);
-                for angle_deg in PRESET_ANGLES {
-                    let allowance = angle_deg.to_radians() * (r + k * t / 2.0);
-                    rows.push(BendTableRow {
-                        thickness: t,
-                        radius: r,
-                        angle_deg,
-                        value: (allowance * 1000.0).round() / 1000.0,
-                    });
-                }
+/// knows the radius and the thickness, not the material; measured values of
+/// one's own tooling replace them. Allowances in millimetres to three decimals.
+pub fn din6935_rows() -> Vec<BendTableRow> {
+    let mut rows = Vec::new();
+    for &t in THICKNESSES {
+        for &r in RADII {
+            let k = din6935_k(r, t);
+            for angle_deg in PRESET_ANGLES {
+                let allowance = angle_deg.to_radians() * (r + k * t / 2.0);
+                rows.push(BendTableRow {
+                    thickness: t,
+                    radius: r,
+                    angle_deg,
+                    value: (allowance * 1000.0).round() / 1000.0,
+                });
             }
         }
-        rows
     }
+    rows
 }
 
 /// A bend table as CSV: a header `thickness_mm,radius_mm,angle_deg,` and
@@ -605,7 +512,7 @@ mod tests {
 
     #[test]
     fn the_shipped_tables_follow_din_6935() {
-        let steel = BendTablePreset::find("steel").unwrap().rows();
+        let steel = din6935_rows();
         check_rows(BendTableValues::Allowance, &steel).unwrap();
         // 2 mm sheet, 2 mm radius, 90°: k = 0.65, neutral at 0.65 mm.
         let a = table_value(&steel, 2.0, 2.0, 90.0).unwrap();

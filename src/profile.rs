@@ -105,10 +105,24 @@ pub struct FlatPattern {
     pub length: f64,
     /// The flat length of each flange, in order.
     pub flanges: Vec<f64>,
+    /// The legs of the bent part, in order, measured to its outside.
+    pub finished: Vec<f64>,
     pub bends: Vec<FlatBend>,
 }
 
 impl FlatPattern {
+    /// The bent part's sizes in words; `None` for a part without bends.
+    pub fn finished_text(&self, width: f64, times: &str) -> Option<String> {
+        let legs: Vec<String> = self.finished.iter().map(|l| short(*l)).collect();
+        (!self.bends.is_empty()).then(|| {
+            format!(
+                "{} mm outside, {} mm wide",
+                legs.join(&format!(" {times} ")),
+                short(width)
+            )
+        })
+    }
+
     /// The bend schedule as lines of text for the command line.
     pub fn schedule(&self) -> Vec<String> {
         let mut out = Vec::new();
@@ -347,7 +361,13 @@ pub fn develop(vertices: &[Vertex], closed: bool, sheet: &Sheet) -> Result<FlatP
         .iter()
         .filter(|p| matches!(p, Piece::Flange { .. }))
         .count();
-    for piece in &pieces {
+    let mut finished = Vec::new();
+    // What a bend adds to the leg beside it, to the outside of the part.
+    let beyond = |piece: Option<&Piece>| match piece {
+        Some(Piece::Bend { fold, .. }) => fold.outside_setback.unwrap_or(fold.radius + t),
+        _ => 0.0,
+    };
+    for (n, piece) in pieces.iter().enumerate() {
         match piece {
             Piece::Flange { length, from } => {
                 if *length < -FLANGE_EPS {
@@ -362,6 +382,8 @@ pub fn develop(vertices: &[Vertex], closed: bool, sheet: &Sheet) -> Result<FlatP
                 }
                 let length = length.max(0.0);
                 flanges.push(length);
+                let before = n.checked_sub(1).and_then(|n| pieces.get(n));
+                finished.push(length + beyond(before) + beyond(pieces.get(n + 1)));
                 x += length;
             }
             Piece::Bend { fold, up } => {
@@ -381,6 +403,7 @@ pub fn develop(vertices: &[Vertex], closed: bool, sheet: &Sheet) -> Result<FlatP
     Ok(FlatPattern {
         length: x,
         flanges,
+        finished,
         bends,
     })
 }
@@ -532,5 +555,32 @@ mod tests {
         let f = fold(&Method::KFactor(0.33), 2.0, 2.0, 135.0).unwrap();
         let ossb = f.outside_setback.unwrap();
         assert!(close(flat.length, 110.0 - 4.0 * ossb + 2.0 * f.allowance));
+    }
+
+    #[test]
+    fn the_finished_legs_are_the_outside_sizes() {
+        let legs = |reference, given: &[f64], angles: &[f64]| {
+            let p = profile_from_legs(given, angles).unwrap();
+            develop(&p, false, &sheet(reference)).unwrap().finished
+        };
+        let near = |a: Vec<f64>, b: &[f64]| {
+            assert!(
+                a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-9),
+                "{a:?}"
+            );
+        };
+        let t = sheet(Reference::Inside).thickness;
+        near(
+            legs(Reference::Outside, &[50.0, 100.0, 50.0], &[90.0, 90.0]),
+            &[50.0, 100.0, 50.0],
+        );
+        near(
+            legs(Reference::Outside, &[40.0, 80.0, 30.0], &[90.0, -90.0]),
+            &[40.0, 80.0, 30.0],
+        );
+        near(
+            legs(Reference::Inside, &[50.0, 100.0, 50.0], &[90.0, 90.0]),
+            &[50.0 + t, 100.0 + 2.0 * t, 50.0 + t],
+        );
     }
 }

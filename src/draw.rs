@@ -142,6 +142,10 @@ pub fn blank(flat: &FlatPattern, origin: [f64; 3], options: &Options) -> Vec<Ent
             h,
             0.0,
         ));
+        if let Some(sizes) = flat.finished_text(w, "x") {
+            let note = format!("FINISHED {sizes}");
+            out.push(text(BEND_NOTES, note, [ox, oy - h * 3.6], h, 0.0));
+        }
     }
     out
 }
@@ -246,6 +250,11 @@ pub fn unfolded(blank: &Blank, origin: [f64; 3], options: &Options) -> Vec<Entit
             if blank.bends.len() == 1 { "" } else { "s" }
         );
         out.push(text(BEND_NOTES, title, [ox, oy - h * 1.8], h, 0.0));
+        if !blank.bends.is_empty() {
+            let [a, b, c] = blank.finished.map(short);
+            let note = format!("FINISHED {a} x {b} x {c} mm outside");
+            out.push(text(BEND_NOTES, note, [ox, oy - h * 3.6], h, 0.0));
+        }
     }
     out
 }
