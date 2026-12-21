@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Sheet metal tools for Open CAD Studio.
 //!
+//! - `SM_UNFOLD`: the flat blank of a bent 3D solid, holes and cut-outs
+//!   included.
 //! - `SM_FLAT`: the flat blank of a press-brake part from its side profile,
 //!   with bend lines (up/down) and notes on their own layers.
 //! - `SM_BENDCALC`: bend allowance, deduction, setbacks and K-factor of one
@@ -16,8 +18,10 @@ pub mod bend;
 pub mod draw;
 pub mod profile;
 pub mod settings;
+pub mod solid;
 pub mod table;
 pub mod ui;
+pub mod unfold;
 
 use ocs_plugin_api::dialog::{DialogControl, DialogDef, DialogResponse, DialogRow, DialogValue};
 use ocs_plugin_api::host::acadrust::entities::EntityType as Entity;
@@ -27,6 +31,7 @@ use ocs_plugin_api::ribbon::{CadModule, IconKind, ModuleEvent, RibbonGroup, Ribb
 
 use crate::bend::{fold, Method};
 use crate::profile::{develop, profile_from_legs, Reference, Sheet, Vertex};
+use crate::solid::Solid;
 use crate::table::{short, write_csv};
 
 // Keep in sync with `plugin.toml`.
@@ -65,11 +70,18 @@ impl CadModule for SheetMetalTab {
             vec![
                 RibbonGroup {
                     title: "Flat Pattern",
-                    tools: vec![RibbonItem::LargeTool(tool(
-                        "SM_FLAT",
-                        "Flat Blank",
-                        include_bytes!("../assets/flat.svg"),
-                    ))],
+                    tools: vec![
+                        RibbonItem::LargeTool(tool(
+                            "SM_UNFOLD",
+                            "Unfold",
+                            include_bytes!("../assets/unfold.svg"),
+                        )),
+                        RibbonItem::LargeTool(tool(
+                            "SM_FLAT",
+                            "Flat Blank",
+                            include_bytes!("../assets/flat.svg"),
+                        )),
+                    ],
                 },
                 RibbonGroup {
                     title: "Bends",
@@ -200,6 +212,39 @@ fn flat_command(host: &mut dyn HostApi) {
     host.start_interactive(Box::new(ui::FlatCommand::new(vertices, closed, about)));
 }
 
+fn unfold_command(host: &mut dyn HostApi) {
+    let pending = ui::PENDING_SOLID
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    let handle = match (pending, host.selection().as_slice()) {
+        (Some(h), _) => h,
+        (None, []) => {
+            host.start_interactive(Box::new(ui::PickSolid));
+            return;
+        }
+        (None, [one]) => *one,
+        (None, many) => {
+            host.push_error(&format!(
+                "Sheet Metal: {} objects are selected; select one bent part, or nothing and \
+                 pick it",
+                many.len()
+            ));
+            return;
+        }
+    };
+    let read = Solid::read(host, handle).and_then(|s| Ok((unfold::thickness(&s)?, s)));
+    match read {
+        Ok((thickness, solid)) => {
+            for layer in draw::layers() {
+                let _ = host.add_layer(layer);
+            }
+            host.start_interactive(Box::new(ui::UnfoldCommand::new(solid, thickness)));
+        }
+        Err(e) => host.push_error(&format!("Sheet Metal: {e}")),
+    }
+}
+
 fn settings_command(host: &mut dyn HostApi) {
     let mut s = settings::current();
     match host.show_dialog(ui::settings_dialog(&s)) {
@@ -321,12 +366,19 @@ impl BuiltinPlugin for SheetMetalPlugin {
         Box::new(SheetMetalTab)
     }
     fn on_load(&mut self, host: &mut dyn HostApi) {
-        for name in ["SM_FLAT", "SM_BENDCALC", "SM_TABLE", "SM_SETTINGS"] {
+        for name in [
+            "SM_UNFOLD",
+            "SM_FLAT",
+            "SM_BENDCALC",
+            "SM_TABLE",
+            "SM_SETTINGS",
+        ] {
             host.register_command_name(name);
         }
     }
     fn dispatch(&self, host: &mut dyn HostApi, cmd: &str) -> bool {
         match cmd.trim().to_ascii_uppercase().as_str() {
+            "SM_UNFOLD" => unfold_command(host),
             "SM_FLAT" => flat_command(host),
             "SM_BENDCALC" => host.start_interactive(Box::new(ui::BendCalc::new())),
             "SM_TABLE" => table_command(host),

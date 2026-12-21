@@ -1,0 +1,260 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! The unfold on solids made by Open CAD Studio's kernel: `tests/fixtures`
+//! holds their faces and edges as `solid.boundary@1` answers them.
+
+use super::*;
+use crate::profile::{develop, profile_from_legs, Reference, Sheet};
+
+fn part(name: &str) -> Solid {
+    let path = format!("{}/tests/fixtures/{name}.json", env!("CARGO_MANIFEST_DIR"));
+    let text = std::fs::read_to_string(path).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    Solid::from_rows(
+        v["faces"].as_array().unwrap(),
+        v["edges"].as_array().unwrap(),
+    )
+    .unwrap()
+}
+
+fn steel() -> Method {
+    Method::preset("steel").unwrap()
+}
+
+/// What `SM_FLAT` gives for the same part from its side profile.
+fn from_profile(legs: &[f64], angles: &[f64], thickness: f64, radius: f64) -> f64 {
+    let sheet = Sheet {
+        thickness,
+        radius,
+        method: steel(),
+        reference: Reference::Outside,
+    };
+    develop(&profile_from_legs(legs, angles).unwrap(), false, &sheet)
+        .unwrap()
+        .length
+}
+
+fn near(a: f64, b: f64) -> bool {
+    (a - b).abs() < 1e-6
+}
+
+/// Length across the bends and along them, whichever way the blank lies.
+fn sides(blank: &Blank, along: f64) -> f64 {
+    let [x, y] = blank.size;
+    if near(x, along) {
+        y
+    } else {
+        assert!(near(y, along), "{:?}", blank.size);
+        x
+    }
+}
+
+#[test]
+fn a_channel_unfolds_to_the_blank_of_its_profile() {
+    let blank = unfold(&part("channel"), &steel(), 9.0, false).unwrap();
+    let flat = from_profile(&[50.0, 100.0, 50.0], &[90.0, 90.0], 2.0, 2.0);
+    assert!(near(blank.thickness, 2.0));
+    assert!(near(sides(&blank, 300.0), flat), "{:?} {flat}", blank.size);
+    assert_eq!(blank.bends.len(), 2);
+    for bend in &blank.bends {
+        // Seen from inside, both flanges come up.
+        assert!(bend.up && !bend.sharp);
+        assert!(near(bend.fold.angle_deg, 90.0) && near(bend.fold.radius, 2.0));
+        assert_eq!(bend.lines.len(), 1);
+        assert!(near(dist2(bend.lines[0][0], bend.lines[0][1]), 300.0));
+    }
+    // A plain rectangle: four corners, nothing cut out, no doubts.
+    assert!(
+        matches!(&blank.outer, Contour::Path(v) if v.len() == 4),
+        "{:?}",
+        blank.outer
+    );
+    assert!(
+        blank.inner.is_empty() && blank.warnings.is_empty(),
+        "{:?}",
+        blank.warnings
+    );
+    assert!(near(blank.area, flat * 300.0));
+    // From the other side the bends go down and the blank keeps its size.
+    let back = unfold(&part("channel"), &steel(), 9.0, true).unwrap();
+    assert!(back.bends.iter().all(|b| !b.up));
+    assert!(near(sides(&back, 300.0), flat));
+}
+
+#[test]
+fn bend_lines_lie_where_the_profile_puts_them() {
+    let blank = unfold(&part("channel"), &steel(), 2.0, false).unwrap();
+    let sheet = Sheet {
+        thickness: 2.0,
+        radius: 2.0,
+        method: steel(),
+        reference: Reference::Outside,
+    };
+    let vertices = profile_from_legs(&[50.0, 100.0, 50.0], &[90.0, 90.0]).unwrap();
+    let flat = develop(&vertices, false, &sheet).unwrap();
+    let across = usize::from(near(blank.size[0], 300.0));
+    let mut found: Vec<f64> = blank.bends.iter().map(|b| b.lines[0][0][across]).collect();
+    found.sort_by(f64::total_cmp);
+    for (a, b) in found.iter().zip(&flat.bends) {
+        assert!(near(*a, b.centre), "{found:?} {:?}", flat.bends);
+    }
+}
+
+#[test]
+fn a_channel_drawn_with_sharp_corners_takes_the_shop_radius() {
+    let blank = unfold(&part("channel_sharp"), &steel(), 2.0, false).unwrap();
+    let flat = from_profile(&[50.0, 100.0, 50.0], &[90.0, 90.0], 2.0, 2.0);
+    assert!(near(sides(&blank, 300.0), flat), "{:?} {flat}", blank.size);
+    assert!(blank.bends.iter().all(|b| b.up && b.sharp));
+    assert!(
+        matches!(&blank.outer, Contour::Path(v) if v.len() == 4),
+        "{:?}",
+        blank.outer
+    );
+    assert!(
+        blank.warnings[0].contains("2 bends"),
+        "{:?}",
+        blank.warnings
+    );
+    // The same from the outside, where other setbacks are taken off.
+    let back = unfold(&part("channel_sharp"), &steel(), 2.0, true).unwrap();
+    assert!(near(sides(&back, 300.0), flat), "{:?}", back.size);
+}
+
+#[test]
+fn a_z_profile_bends_both_ways() {
+    let blank = unfold(&part("zed"), &steel(), 1.5, false).unwrap();
+    let flat = from_profile(&[40.0, 60.0, 40.0], &[90.0, -90.0], 1.5, 1.5);
+    assert!(near(sides(&blank, 120.0), flat), "{:?} {flat}", blank.size);
+    let ups = blank.bends.iter().filter(|b| b.up).count();
+    assert_eq!((ups, blank.bends.len()), (1, 2));
+}
+
+#[test]
+fn holes_come_along_in_their_true_size_and_place() {
+    let blank = unfold(&part("channel_holes"), &steel(), 2.0, false).unwrap();
+    assert_eq!(blank.inner.len(), 3);
+    let mut circles: Vec<(f64, V2)> = blank
+        .inner
+        .iter()
+        .filter_map(|c| match c {
+            Contour::Circle { center, radius } => Some((*radius, *center)),
+            Contour::Path(_) => None,
+        })
+        .collect();
+    circles.sort_by(|a, b| a.0.total_cmp(&b.0));
+    assert!(near(circles[0].0, 6.0) && near(circles[1].0, 10.0));
+    // 20 across the web and 140 along it, as in the part.
+    let apart = sub2(circles[1].1, circles[0].1);
+    let (a, b) = (apart[0].abs(), apart[1].abs());
+    assert!(near(a.min(b), 20.0) && near(a.max(b), 140.0), "{apart:?}");
+    let slot = blank
+        .inner
+        .iter()
+        .find(|c| matches!(c, Contour::Path(_)))
+        .unwrap();
+    assert!(near(area(&slot.points()).abs(), 400.0));
+    let flat = from_profile(&[50.0, 100.0, 50.0], &[90.0, 90.0], 2.0, 2.0);
+    let holes = std::f64::consts::PI * 136.0 + 400.0;
+    assert!(near(blank.area, flat * 300.0 - holes));
+}
+
+#[test]
+fn a_bend_line_stops_at_a_hole_through_the_bend() {
+    let blank = unfold(&part("channel_bend_hole"), &steel(), 2.0, false).unwrap();
+    assert_eq!(blank.inner.len(), 1);
+    let mut pieces: Vec<usize> = blank.bends.iter().map(|b| b.lines.len()).collect();
+    pieces.sort_unstable();
+    assert_eq!(pieces, [1, 2]);
+    let cut = blank.bends.iter().find(|b| b.lines.len() == 2).unwrap();
+    let whole: f64 = cut.lines.iter().map(|[a, b]| dist2(*a, *b)).sum();
+    assert!(near(whole, 280.0), "{whole}");
+    // The cut-out reaches 6 mm past the bend zone on either flange.
+    let ring = blank.inner[0].points();
+    assert!(near(area(&ring).abs(), 20.0 * (12.0 + cut.fold.allowance)));
+}
+
+#[test]
+fn a_flat_plate_is_its_own_blank() {
+    let blank = unfold(&part("plate"), &steel(), 2.0, false).unwrap();
+    assert!(blank.bends.is_empty() && near(blank.thickness, 3.0));
+    let [x, y] = blank.size;
+    assert!(near(x.max(y), 80.0) && near(x.min(y), 50.0));
+    let Contour::Path(v) = &blank.outer else {
+        panic!("{:?}", blank.outer)
+    };
+    // The rounded corner stays one arc.
+    assert_eq!(
+        (v.len(), v.iter().filter(|(_, b)| *b != 0.0).count()),
+        (5, 1)
+    );
+    assert!(matches!(blank.inner[..], [Contour::Circle { radius, .. }] if near(radius, 5.0)));
+}
+
+#[test]
+fn a_tray_opens_at_its_corners() {
+    let blank = unfold(&part("tray"), &steel(), 1.0, false).unwrap();
+    assert_eq!(blank.bends.len(), 4);
+    assert!(blank.bends.iter().all(|b| b.up));
+    let across = from_profile(&[30.0, 100.0, 30.0], &[90.0, 90.0], 1.0, 1.0);
+    let along = from_profile(&[30.0, 200.0, 30.0], &[90.0, 90.0], 1.0, 1.0);
+    let [x, y] = blank.size;
+    assert!(
+        near(x.max(y), along) && near(x.min(y), across),
+        "{:?}",
+        blank.size
+    );
+    assert!(blank
+        .warnings
+        .iter()
+        .any(|w| w.contains("closes on itself")));
+}
+
+#[test]
+fn a_tube_opens_along_one_edge() {
+    let blank = unfold(&part("tube"), &steel(), 2.0, false).unwrap();
+    assert_eq!(blank.bends.len(), 3);
+    assert!(blank
+        .warnings
+        .iter()
+        .any(|w| w.contains("closes on itself")));
+}
+
+#[test]
+fn what_is_no_bent_sheet_is_refused_in_words() {
+    for (name, words) in [
+        ("welded", "welded"),
+        ("thick", "thick"),
+        ("rod", "not a sheet part"),
+    ] {
+        let e = unfold(&part(name), &steel(), 2.0, false);
+        println!("{name}: {e:?}");
+        assert!(e.unwrap_err().contains(words), "{name}");
+    }
+}
+
+#[test]
+fn the_blank_is_drawn_on_the_cutting_layers() {
+    use ocs_plugin_api::host::EntityType as E;
+    let blank = unfold(&part("channel_holes"), &steel(), 2.0, false).unwrap();
+    let options = crate::draw::Options {
+        width: 0.0,
+        notes: true,
+        tangents: true,
+        sheet: "t 2 mm".into(),
+    };
+    let drawn = crate::draw::unfolded(&blank, [10.0, 20.0, 0.0], &options);
+    let on = |layer: &str| drawn.iter().filter(|e| e.common().layer == layer).count();
+    assert_eq!(on("CUT_OUTER"), 1);
+    assert_eq!(on("CUT_INNER"), 3);
+    assert_eq!(on("BEND_UP"), 2);
+    assert_eq!(on("BEND_TANGENT"), 4);
+    assert_eq!(on("BEND_NOTES"), 3);
+    assert_eq!(
+        drawn.iter().filter(|e| matches!(e, E::Circle(_))).count(),
+        2
+    );
+    let E::LwPolyline(outline) = &drawn[0] else {
+        panic!("the outline is a polyline")
+    };
+    assert!(outline.is_closed && outline.vertices.iter().all(|v| v.location.x > 10.0 - 1e-6));
+}

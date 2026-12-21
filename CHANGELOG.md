@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.0
+
+- `SM_UNFOLD`: flat blank of a bent 3D solid. Reads the thickness, the bends
+  and their radii from the solid, carries holes and cut-outs along (layer
+  `CUT_INNER`), stops bend lines at holes and notches, and gives the same size
+  as `SM_FLAT` for the same part. Sharp corners take the shop's inside radius.
+  Parts that cannot be laid flat are refused with the reason.
+- Needs plugin API 82 (`solid.boundary@1`).
+
 ## 0.1.0
 
 - `SM_FLAT`: flat blank of a press-brake part from its side profile (polyline

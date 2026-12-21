@@ -1,15 +1,35 @@
 # Sheet Metal for Open CAD Studio
 
 Press-brake tools for [Open CAD Studio](https://github.com/HakanSeven12/OpenCADStudio):
-draw the side profile of a part, get its flat blank with the bend lines on
-their own layers, ready for the laser.
+unfold a bent 3D part, or draw its side profile, and get its flat blank with the
+holes and bend lines on their own layers, ready for the laser.
 
 | Command | Ribbon | What it does |
 |---|---|---|
+| `SM_UNFOLD` | Sheet Metal › Unfold | Flat blank of a bent 3D solid, holes and cut-outs included |
 | `SM_FLAT` | Sheet Metal › Flat Blank | Flat blank of a part from its side profile |
 | `SM_BENDCALC` | Sheet Metal › Bend Calculator | BA, BD, setbacks and K-factor of one bend, live |
 | `SM_TABLE` | Sheet Metal › Bend Table | Saves the active bend table as CSV to edit |
 | `SM_SETTINGS` | Sheet Metal › Sheet Settings | Material, thickness, radius, bend method |
+
+## Unfold a 3D part
+
+1. Run `SM_UNFOLD` and pick the part (or select it first). It must be one 3D
+   solid of one sheet thickness.
+2. The dialog shows the blank's size, its bends and anything to check. The
+   thickness and the radii of round bends are read from the solid. Bends
+   modelled as sharp corners are bent with the inside radius you give.
+3. Click **Place blank** and pick where its lower-left corner goes.
+
+The blank is seen from the side most bends go up on; **Show the other side**
+turns it over. Bends are worked out as set in Sheet Settings, the same way as
+for `SM_FLAT`, so both commands give the same size.
+
+A part that closes on itself (a tray with closed corners, a tube) is opened
+along its corners or one edge, and the dialog says so: check where the seam is
+and leave the gap your corners need. Parts of more than one thickness, welded
+from several sheets, or with bends that are not plain cylinders are refused
+with the reason. Dimples, louvres and other formed features are not unfolded.
 
 ## Flat blank in four steps
 
@@ -29,12 +49,13 @@ expects:
 | Layer | Holds |
 |---|---|
 | `CUT_OUTER` | The blank's outline (closed polyline) |
+| `CUT_INNER` | Holes and cut-outs (closed polylines and circles) |
 | `BEND_UP` | Bend lines where the flange bends up (green) |
 | `BEND_DOWN` | Bend lines where the flange bends down (red) |
 | `BEND_TANGENT` | Start and end of each bend zone (optional) |
 | `BEND_NOTES` | `1 UP 90° R2` at each bend and a title line (optional) |
 
-**Up and down:** walking the polyline from its first point, a bend where it
+**Up and down (`SM_FLAT`):** walking the polyline from its first point, a bend where it
 turns left (counter-clockwise) is UP, a bend where it turns right is DOWN.
 
 ## How bends are worked out
@@ -78,7 +99,7 @@ inside radius `r`, thickness `t`, K-factor `K`:
 ## Install
 
 From Open CAD Studio's **Plugin Manager**, add `altimoh18-droid/ocs-sheetmetal`.
-Needs an Open CAD Studio build with plugin API 79 or newer.
+Needs an Open CAD Studio build with plugin API 82 or newer.
 
 To build it yourself:
 

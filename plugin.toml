@@ -1,7 +1,7 @@
 [plugin]
 id = "opencad.sheetmetal"
 name = "Sheet Metal"
-version = "0.1.0"
+version = "0.2.0"
 description = "Flat patterns, bend allowance and bend tables for press-brake parts"
 author = "Eltiganey Mohammed"
 license = "GPL-3.0-only"
@@ -9,7 +9,7 @@ repository = "altimoh18-droid/ocs-sheetmetal"
 
 [opencad]
 # Keep in sync with ApiVersion::CURRENT of the ocs_plugin_api revision in Cargo.toml.
-api_version = 79
+api_version = 82
 # The release workflow fills these from the compiler, Cargo.lock and the
 # ocs_plugin_api build.
 rustc_version = "__RUSTC_VERSION__"

@@ -14,7 +14,12 @@ use crate::bend::fold;
 use crate::draw;
 use crate::profile::{develop, FlatPattern, Reference, Vertex};
 use crate::settings::{self, Settings, METHODS, M_ALLOWANCE, M_DEDUCTION, M_KFACTOR, M_TABLE};
+use crate::solid::Solid;
 use crate::table::short;
+use crate::unfold::{unfold, Blank};
+
+/// The solid picked for SM_UNFOLD, handed from the pick to the next dispatch.
+pub static PENDING_SOLID: Mutex<Option<Handle>> = Mutex::new(None);
 
 /// The entity picked for SM_FLAT, handed from the pick to the next dispatch.
 pub static PENDING_PROFILE: Mutex<Option<Handle>> = Mutex::new(None);
@@ -586,6 +591,233 @@ impl InteractiveCommand for PickProfile {
     fn on_object_pick(&mut self, handle: Handle, _pt: [f64; 3]) -> CommandStep {
         *PENDING_PROFILE.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
         CommandStep::Dispatch("SM_FLAT".into())
+    }
+    fn on_point(&mut self, _pt: [f64; 3]) -> CommandStep {
+        CommandStep::NeedPoint
+    }
+}
+
+// ── Unfold ──────────────────────────────────────────────────────────────────
+
+/// The blank of the solid by the settings, or the reason there is none.
+fn blank_of(solid: &Solid, s: &Settings, flip: bool) -> Result<Blank, String> {
+    if let Some(what) = unfinished(s, false, false) {
+        return Err(format!("enter the {what}"));
+    }
+    unfold(solid, &s.method()?, s.radius, flip)
+}
+
+const UNFOLD_LABELS: [&str; 3] = ["r_blank", "r_bends", "r_warn"];
+
+fn unfold_results(blank: &Result<Blank, String>) -> [String; 3] {
+    match blank {
+        Ok(b) => {
+            let bends: Vec<String> = b
+                .bends
+                .iter()
+                .map(|b| {
+                    format!(
+                        "{} {} {}° R{}",
+                        b.number,
+                        if b.up { "UP" } else { "DN" },
+                        short(b.fold.angle_deg),
+                        short(b.fold.radius)
+                    )
+                })
+                .collect();
+            [
+                format!(
+                    "Blank: {} × {} mm, {} mm sheet, {} cut-out{}",
+                    short(b.size[0]),
+                    short(b.size[1]),
+                    short(b.thickness),
+                    b.inner.len(),
+                    if b.inner.len() == 1 { "" } else { "s" }
+                ),
+                if bends.is_empty() {
+                    "No bends: the part is flat.".to_string()
+                } else {
+                    format!("Bends: {}", bends.join(", "))
+                },
+                b.warnings
+                    .iter()
+                    .map(|w| check(w))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ]
+        }
+        Err(e) => ["Blank: —".to_string(), check(e), String::new()],
+    }
+}
+
+/// SM_UNFOLD after the solid is read: the options with the blank's figures,
+/// then the blank follows the cursor until it is placed.
+pub struct UnfoldCommand {
+    solid: Solid,
+    thickness: f64,
+    settings: Settings,
+    flip: bool,
+    stage: Stage,
+    blank: Option<Blank>,
+}
+
+impl UnfoldCommand {
+    pub fn new(solid: Solid, thickness: f64) -> Self {
+        UnfoldCommand {
+            solid,
+            thickness,
+            settings: Settings {
+                thickness,
+                ..settings::current()
+            },
+            flip: false,
+            stage: Stage::Dialog,
+            blank: None,
+        }
+    }
+
+    fn read(&mut self, values: &HashMap<String, DialogValue>) {
+        self.settings.read(values);
+        // The part says how thick it is.
+        self.settings.thickness = self.thickness;
+        if let Some(DialogValue::Bool(flip)) = values.get("flip") {
+            self.flip = *flip;
+        }
+    }
+
+    fn work_out(&self) -> Result<Blank, String> {
+        blank_of(&self.solid, &self.settings, self.flip)
+    }
+
+    fn dialog(&self) -> DialogDef {
+        let mut dialog = DialogDef::new("Sheet Metal: Unfold")
+            .submit_label("Place blank")
+            .cancel_label("Cancel")
+            .width(500.0)
+            .validate_on_submit(true)
+            .with_row(DialogRow::single(DialogControl::StyledText {
+                text: "The thickness and the radii of round bends are read from the solid. The \
+                       radius below is for bends modelled as sharp corners."
+                    .into(),
+                style: TextStyle::Muted,
+                align_h: None,
+            }));
+        for row in sheet_rows(&self.settings) {
+            dialog = dialog.with_row(row);
+        }
+        dialog = dialog
+            .with_row(heading("Blank"))
+            .with_row(DialogRow::new(vec![
+                DialogControl::Checkbox {
+                    id: "notes".into(),
+                    label: "Bend notes".into(),
+                    default: self.settings.notes,
+                },
+                DialogControl::Checkbox {
+                    id: "tangents".into(),
+                    label: "Bend zone lines".into(),
+                    default: self.settings.tangents,
+                },
+                DialogControl::Checkbox {
+                    id: "flip".into(),
+                    label: "Show the other side".into(),
+                    default: self.flip,
+                },
+            ]))
+            .with_row(heading("Result"));
+        for (id, value) in UNFOLD_LABELS.iter().zip(unfold_results(&self.work_out())) {
+            dialog = dialog.with_row(label(id, value));
+        }
+        dialog.disabled.push("thickness".into());
+        dialog.tooltips.insert(
+            "flip".into(),
+            "Turns the blank over: bends up become bends down. The size stays the same.".into(),
+        );
+        with_sheet_extras(dialog, &self.settings)
+    }
+}
+
+impl InteractiveCommand for UnfoldCommand {
+    fn prompt(&self) -> String {
+        match self.stage {
+            Stage::Dialog => "Unfold options".into(),
+            Stage::Place => "Pick the lower-left corner of the blank".into(),
+        }
+    }
+    fn modal_dialog(&self) -> Option<DialogDef> {
+        (self.stage == Stage::Dialog).then(|| self.dialog())
+    }
+    fn on_dialog_action(&mut self, event: DialogEvent) -> DialogActionResponse {
+        self.read(&values_of(&event));
+        let blank = self.work_out();
+        if blank.is_ok() && event.action == "submit" {
+            return DialogActionResponse::Submit;
+        }
+        let mut out = HashMap::new();
+        enabled_updates(&self.settings, &mut out);
+        for (id, value) in UNFOLD_LABELS.iter().zip(unfold_results(&blank)) {
+            out.insert(id.to_string(), text(value));
+        }
+        DialogActionResponse::UpdateValues(out)
+    }
+    fn on_dialog_response(&mut self, response: DialogResponse) -> CommandStep {
+        let DialogResponse::Submitted(values) = response else {
+            return CommandStep::Cancel;
+        };
+        self.read(&values);
+        match self.work_out() {
+            Ok(blank) => {
+                settings::remember(&self.settings);
+                self.blank = Some(blank);
+                self.stage = Stage::Place;
+                CommandStep::NeedPoint
+            }
+            Err(_) => CommandStep::Cancel,
+        }
+    }
+    fn on_cursor_move(&mut self, pt: [f64; 3]) -> Vec<PreviewWire> {
+        match (&self.stage, &self.blank) {
+            (Stage::Place, Some(blank)) => draw::unfolded_preview(blank, pt),
+            _ => Vec::new(),
+        }
+    }
+    fn on_point(&mut self, pt: [f64; 3]) -> CommandStep {
+        match (&self.stage, &self.blank) {
+            (Stage::Place, Some(blank)) => {
+                let method = self
+                    .settings
+                    .method()
+                    .map(|m| m.describe())
+                    .unwrap_or_default();
+                let options = draw::Options {
+                    width: 0.0,
+                    notes: self.settings.notes,
+                    tangents: self.settings.tangents,
+                    sheet: format!("t {} mm, {method}", short(self.thickness)),
+                };
+                CommandStep::CommitManyAndEnd(draw::unfolded(blank, pt, &options))
+            }
+            _ => CommandStep::NeedPoint,
+        }
+    }
+    fn on_enter(&mut self) -> CommandStep {
+        CommandStep::Cancel
+    }
+}
+
+/// SM_UNFOLD with nothing selected: pick the solid, then run SM_UNFOLD again.
+pub struct PickSolid;
+
+impl InteractiveCommand for PickSolid {
+    fn prompt(&self) -> String {
+        "Select the bent part (a 3D solid)".into()
+    }
+    fn needs_object_pick(&self) -> bool {
+        true
+    }
+    fn on_object_pick(&mut self, handle: Handle, _pt: [f64; 3]) -> CommandStep {
+        *PENDING_SOLID.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+        CommandStep::Dispatch("SM_UNFOLD".into())
     }
     fn on_point(&mut self, _pt: [f64; 3]) -> CommandStep {
         CommandStep::NeedPoint

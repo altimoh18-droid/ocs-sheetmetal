@@ -5,7 +5,7 @@ version = 4
 [[package]]
 name = "acadrust"
 version = "0.6.9"
-source = "git+https://github.com/hakanaktt/acadrust.git?rev=4cca30c8ec7716138e26c549ed2236717f055a5a#4cca30c8ec7716138e26c549ed2236717f055a5a"
+source = "git+https://github.com/hakanaktt/acadrust.git?rev=c5af96adb99b52a05f39b1aed813fc1a46a2b38a#c5af96adb99b52a05f39b1aed813fc1a46a2b38a"
 dependencies = [
  "anyhow",
  "bitflags",
@@ -541,7 +541,7 @@ dependencies = [
 
 [[package]]
 name = "ocs-sheetmetal"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ocs_plugin_api",
  "serde_json",
@@ -550,7 +550,7 @@ dependencies = [
 [[package]]
 name = "ocs_plugin_api"
 version = "0.2.1"
-source = "git+https://github.com/HakanSeven12/OpenCADStudio?rev=286c4ecd8#286c4ecd810254568e1057e0f845e2ee6ab1bd9a"
+source = "git+https://github.com/HakanSeven12/OpenCADStudio?rev=12c23d08fa0a16fa3a035bebeb9742218513b16b#12c23d08fa0a16fa3a035bebeb9742218513b16b"
 dependencies = [
  "bincode",
  "cargo-lock",
@@ -587,7 +587,7 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 [[package]]
 name = "opencaddocument"
 version = "0.1.0"
-source = "git+https://github.com/HakanSeven12/opencaddocument.git?rev=194f827e87d52f21647835647355158b1961e612#194f827e87d52f21647835647355158b1961e612"
+source = "git+https://github.com/HakanSeven12/opencaddocument.git?rev=d3f38625c2c33f0af751a4c9bf0a58aee2540676#d3f38625c2c33f0af751a4c9bf0a58aee2540676"
 dependencies = [
  "acadrust",
  "serde",
