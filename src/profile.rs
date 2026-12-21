@@ -583,4 +583,26 @@ mod tests {
             &[50.0 + t, 100.0 + 2.0 * t, 50.0 + t],
         );
     }
+
+    /// Cut, bent and measured at SSART Metal Industry, Ajman, December 2026.
+    /// A change that moves these figures makes wrong blanks.
+    #[test]
+    fn the_factory_checked_channel_keeps_its_blank() {
+        let sheet = Sheet {
+            thickness: 2.0,
+            radius: 2.0,
+            method: Method::din6935(),
+            reference: Reference::Outside,
+        };
+        let p = profile_from_legs(&[15.0, 50.0, 15.0], &[90.0, 90.0]).unwrap();
+        let flat = develop(&p, false, &sheet).unwrap();
+        let near = |a: f64, b: f64| assert!((a - b).abs() < 0.005, "{a} for {b}");
+        near(flat.length, 72.326);
+        near(flat.bends[0].centre, 13.08);
+        near(flat.bends[1].centre - flat.bends[0].centre, 46.16);
+        near(flat.length - flat.bends[1].centre, 13.08);
+        near(flat.finished[0], 15.0);
+        near(flat.finished[1], 50.0);
+        near(flat.finished[2], 15.0);
+    }
 }

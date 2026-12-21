@@ -125,6 +125,14 @@ thickness_mm,radius_mm,angle_deg,allowance_mm
 > time, bend a test piece on your own tooling and use a measured value or your
 > own table.
 
+### Checked on a press brake
+
+| Part (outside) | Sheet | Method | Blank | Bend lines from the edge |
+|---|---|---|---|---|
+| Channel 15 × 50 × 15, 70 long | 2 mm mild steel, R2 | DIN 6935 table | 72.326 × 70 mm | 13.08 and 59.24 mm |
+
+Other materials, thicknesses and tooling still need a test piece of their own.
+
 ## Formulas
 
 For a bend of `θ` degrees bent (90 = right angle; included angle = 180 − θ),
