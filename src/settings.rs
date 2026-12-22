@@ -69,6 +69,8 @@ pub struct Settings {
     /// The blank's width: the length of the bend lines.
     pub width: f64,
     pub notes: bool,
+    /// Dimensions on the blank.
+    pub dims: bool,
     pub tangents: bool,
     /// The bend calculator's angle and whether it is the included angle.
     pub angle: f64,
@@ -90,6 +92,7 @@ impl Default for Settings {
             reference: Reference::Outside,
             width: 100.0,
             notes: true,
+            dims: true,
             tangents: false,
             angle: 90.0,
             included: false,
@@ -205,6 +208,9 @@ impl Settings {
         if let Some(b) = flag("notes") {
             self.notes = b;
         }
+        if let Some(b) = flag("dims") {
+            self.dims = b;
+        }
         if let Some(b) = flag("tangents") {
             self.tangents = b;
         }
@@ -228,7 +234,7 @@ impl Settings {
     fn to_text(&self) -> String {
         format!(
             "method={}\nmaterial={}\nk={}\nmeasured={}\ntable={}\nthickness={}\nradius={}\nreference={}\n\
-             width={}\nnotes={}\ntangents={}\nangle={}\nincluded={}\nrelief={}\n\
+             width={}\nnotes={}\ndims={}\ntangents={}\nangle={}\nincluded={}\nrelief={}\n\
              relief_width={}\nrelief_depth={}\n",
             METHOD_KEYS[self.method],
             self.material().id,
@@ -240,6 +246,7 @@ impl Settings {
             self.reference.key(),
             self.width,
             self.notes,
+            self.dims,
             self.tangents,
             self.angle,
             self.included,
@@ -280,6 +287,7 @@ impl Settings {
                 }
                 "width" => num(&mut s.width),
                 "notes" => s.notes = value.trim() == "true",
+                "dims" => s.dims = value.trim() == "true",
                 "tangents" => s.tangents = value.trim() == "true",
                 "angle" => num(&mut s.angle),
                 "relief" => s.relief.shape = Shape::from_key(value.trim()).unwrap_or_default(),

@@ -79,3 +79,5 @@ jobs:
           files: |
             dist/${{ matrix.asset }}
             dist/plugin.toml
+            LICENSE
+            LICENSES/*.txt

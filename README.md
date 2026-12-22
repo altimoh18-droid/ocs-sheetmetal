@@ -62,6 +62,7 @@ expects:
 | `BEND_DOWN` | Bend lines where the flange bends down (red) |
 | `BEND_TANGENT` | Start and end of each bend zone (optional) |
 | `BEND_NOTES` | `1 UP 90° R2` at each bend and a title line (optional) |
+| `BLANK_DIMS` | The blank's size and where the bend lines lie (optional, never in the laser DXF) |
 
 **Up and down (`SM_FLAT`):** walking the polyline from its first point, a bend where it
 turns left (counter-clockwise) is UP, a bend where it turns right is DOWN.
@@ -147,7 +148,8 @@ inside radius `r`, thickness `t`, K-factor `K`:
 ## Install
 
 From Open CAD Studio's **Plugin Manager**, add `altimoh18-droid/ocs-sheetmetal`.
-Needs an Open CAD Studio build with plugin API 82 or newer.
+Needs Open CAD Studio 2026.52 (plugin API 81) or newer; `SM_UNFOLD` needs the
+version after 2026.52 (plugin API 82).
 
 To build it yourself:
 

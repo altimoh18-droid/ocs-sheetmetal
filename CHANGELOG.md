@@ -17,7 +17,10 @@
 - The finished sizes of the bent part, beside the blank's and in the notes.
 - Fixed: `SM_SETTINGS` and `SM_TABLE` did not keep what was filled in.
 - New ribbon icons that follow the light and dark themes.
-- Needs plugin API 82 (`solid.boundary@1`).
+- Dimensions drawn on the blank (layer `BLANK_DIMS`): its size and where the
+  bend lines lie. They stay out of the laser DXF and can be turned off.
+- Works in Open CAD Studio 2026.52. `SM_UNFOLD` needs the version after it
+  (plugin API 82, `solid.boundary@1`) and says so in an older one.
 
 ## 0.1.0
 

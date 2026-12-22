@@ -3,7 +3,10 @@
 //! software expects. The layer names follow MitCad's flat pattern DXF
 //! (`CUT_OUTER`, `BEND_UP`, `BEND_DOWN`, `BEND_TANGENT`).
 
-use ocs_plugin_api::host::acadrust::entities::{Circle, Line, LwPolyline, Text};
+use ocs_plugin_api::host::acadrust::entities::{
+    Circle, Dimension, DimensionLinear, Line, LwPolyline, Text,
+};
+use ocs_plugin_api::host::acadrust::xdata::{ExtendedDataRecord, XDataValue};
 use ocs_plugin_api::host::acadrust::{Color, Vector2, Vector3};
 use ocs_plugin_api::host::{EntityType, LayerConfig, PreviewWire};
 
@@ -17,6 +20,7 @@ pub const BEND_UP: &str = "BEND_UP";
 pub const BEND_DOWN: &str = "BEND_DOWN";
 pub const BEND_TANGENT: &str = "BEND_TANGENT";
 pub const BEND_NOTES: &str = "BEND_NOTES";
+pub const BLANK_DIMS: &str = "BLANK_DIMS";
 
 /// The layers of a blank and their colours.
 pub fn layers() -> Vec<LayerConfig> {
@@ -35,6 +39,11 @@ pub fn layers() -> Vec<LayerConfig> {
             "Where each bend zone starts and ends",
         ),
         (BEND_NOTES, Color::YELLOW, "Bend notes (not cut)"),
+        (
+            BLANK_DIMS,
+            Color::WHITE,
+            "Dimensions of the blank and its bend lines (not cut)",
+        ),
     ]
     .into_iter()
     .map(|(name, color, description)| LayerConfig {
@@ -58,6 +67,8 @@ pub struct Options {
     pub width: f64,
     pub notes: bool,
     pub tangents: bool,
+    /// The blank's size and where its bend lines lie.
+    pub dims: bool,
     /// The sheet, for the title note.
     pub sheet: String,
 }
@@ -73,6 +84,100 @@ fn text(layer: &str, value: String, at: [f64; 2], height: f64, rotation: f64) ->
     t.rotation = rotation;
     t.common.layer = layer.to_string();
     EntityType::Text(t)
+}
+
+/// A linear dimension whose text is `h` high whatever the drawing's
+/// dimension style says, so it reads at the blank's size.
+fn dimension(a: [f64; 2], b: [f64; 2], at: [f64; 2], upright: bool, h: f64) -> EntityType {
+    let point = |p: [f64; 2]| Vector3::new(p[0], p[1], 0.0);
+    let turn = if upright {
+        std::f64::consts::FRAC_PI_2
+    } else {
+        0.0
+    };
+    let mut d = DimensionLinear::rotated(point(a), point(b), turn);
+    d.definition_point = point(at);
+    d.base.definition_point = point(at);
+    // The style's variables this dimension has its own values of, by their
+    // DXF group codes.
+    let real = [
+        (40, 1.0),       // DIMSCALE
+        (41, 0.8 * h),   // DIMASZ, arrows
+        (42, 0.3 * h),   // DIMEXO, extension line offset
+        (44, 0.4 * h),   // DIMEXE, extension line past the dimension line
+        (140, h),        // DIMTXT, text height
+        (147, 0.35 * h), // DIMGAP
+    ];
+    let whole = [
+        (73, 0),  // DIMTIH, text along the dimension line
+        (74, 0),  // DIMTOH
+        (77, 1),  // DIMTAD, text over the dimension line
+        (78, 8),  // DIMZIN, no trailing zeros
+        (271, 2), // DIMDEC, decimals
+    ];
+    let mut own = ExtendedDataRecord::new("ACAD");
+    own.add_value(XDataValue::String("DSTYLE".into()));
+    own.add_value(XDataValue::ControlString("{".into()));
+    for (code, value) in real {
+        own.add_value(XDataValue::Integer16(code));
+        own.add_value(XDataValue::Real(value));
+    }
+    for (code, value) in whole {
+        own.add_value(XDataValue::Integer16(code));
+        own.add_value(XDataValue::Integer16(value));
+    }
+    own.add_value(XDataValue::ControlString("}".into()));
+    d.base.common.extended_data.add_record(own);
+    d.base.common.layer = BLANK_DIMS.to_string();
+    EntityType::Dimension(Box::new(Dimension::Linear(d)))
+}
+
+/// The dimensions of a blank: its size, and in chains from edge to edge
+/// where its bend lines lie, those at `xs` across its length and those at
+/// `ys` across its height.
+fn dimensions(
+    [ox, oy]: [f64; 2],
+    [l, w]: [f64; 2],
+    xs: &[f64],
+    ys: &[f64],
+    h: f64,
+    notes: bool,
+) -> Vec<EntityType> {
+    let chain = |stops: &[f64], end: f64| {
+        let mut all = vec![0.0, end];
+        all.extend(stops.iter().filter(|s| **s > 0.01 && **s < end - 0.01));
+        all.sort_by(f64::total_cmp);
+        all.dedup_by(|a, b| (*a - *b).abs() < 0.01);
+        all
+    };
+    let (xs, ys) = (chain(xs, l), chain(ys, w));
+    let mut out = Vec::new();
+    // Along the bottom, clear of the notes that stand there.
+    let base = oy - if notes { 4.4 * h } else { 0.0 };
+    let mut level = base - 3.0 * h;
+    let mut across = |from: f64, to: f64, y: f64| {
+        let (a, b) = ([ox + from, base], [ox + to, base]);
+        out.push(dimension(a, b, [ox + to, y], false, h));
+    };
+    if xs.len() > 2 {
+        for pair in xs.windows(2) {
+            across(pair[0], pair[1], level);
+        }
+        level -= 3.0 * h;
+    }
+    across(0.0, l, level);
+    // The height on the left, the bend lines on the right.
+    let mut up = |x: f64, from: f64, to: f64, at: f64| {
+        let (a, b) = ([x, oy + from], [x, oy + to]);
+        out.push(dimension(a, b, [at, oy + to], true, h));
+    };
+    up(ox, 0.0, w, ox - 3.0 * h);
+    if ys.len() > 2 {
+        for pair in ys.windows(2) {
+            up(ox + l, pair[0], pair[1], ox + l + 3.0 * h);
+        }
+    }
+    out
 }
 
 /// A text height that reads at the blank's size.
@@ -147,6 +252,11 @@ pub fn blank(flat: &FlatPattern, origin: [f64; 3], options: &Options) -> Vec<Ent
             out.push(text(BEND_NOTES, note, [ox, oy - h * 3.6], h, 0.0));
         }
     }
+    if options.dims {
+        let h = note_height(flat, w);
+        let xs: Vec<f64> = flat.bends.iter().map(|b| b.centre).collect();
+        out.extend(dimensions([ox, oy], [l, w], &xs, &[], h, options.notes));
+    }
     out
 }
 
@@ -216,9 +326,22 @@ pub fn unfolded(blank: &Blank, origin: [f64; 3], options: &Options) -> Vec<Entit
             out.extend(zone.map(|[a, b]| line(BEND_TANGENT, at(*a), at(*b))));
         }
     }
+    let small = blank.size[0].min(blank.size[1]).max(1.0);
+    let h = ((small / 25.0) * 2.0).round().clamp(2.0, 50.0) / 2.0;
+    if options.dims {
+        // Bend lines that run askew have no place on either side.
+        let lines = blank.bends.iter().flat_map(|b| &b.lines);
+        let (mut xs, mut ys) = (Vec::new(), Vec::new());
+        for [a, b] in lines {
+            if (a[0] - b[0]).abs() < 1e-3 {
+                xs.push(a[0]);
+            } else if (a[1] - b[1]).abs() < 1e-3 {
+                ys.push(a[1]);
+            }
+        }
+        out.extend(dimensions([ox, oy], blank.size, &xs, &ys, h, options.notes));
+    }
     if options.notes {
-        let small = blank.size[0].min(blank.size[1]).max(1.0);
-        let h = ((small / 25.0) * 2.0).round().clamp(2.0, 50.0) / 2.0;
         for bend in &blank.bends {
             // Just over the longest piece of the bend line, at its start.
             let long = |[a, b]: &[[f64; 2]; 2]| (b[0] - a[0]).hypot(b[1] - a[1]);

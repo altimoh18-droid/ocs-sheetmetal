@@ -3,7 +3,15 @@
 //! plugin API v82), put together from its pages.
 
 use ocs_plugin_api::host::{Handle, HostApi};
-use ocs_plugin_api::ops::{OpItemOutcome, OpRequest, ReadGrant, OP_SOLID_BOUNDARY};
+use ocs_plugin_api::ops::{OpItemOutcome, OpRequest, ReadGrant};
+
+/// The operation that reads a solid, in Open CAD Studio from plugin API 82
+/// on. The plugin is built for API 81, whose hosts refuse it by name, so the
+/// other commands work there too.
+const OP_SOLID_BOUNDARY: &str = "solid.boundary@1";
+const TOO_OLD: &str = "this Open CAD Studio cannot read a 3D solid's faces for a plugin yet: \
+                       SM_UNFOLD needs a version newer than 2026.52. SM_FLAT makes the same \
+                       blank from the part's side profile";
 use serde_json::Value;
 
 pub type V3 = [f64; 3];
@@ -36,6 +44,15 @@ pub fn unit(a: V3) -> V3 {
         scale(a, 1.0 / l)
     } else {
         a
+    }
+}
+
+/// The host's words for not running a request at all.
+fn refused(why: String) -> String {
+    if why.contains("does not serve") || why.contains("not implemented by this host") {
+        TOO_OLD.into()
+    } else {
+        why
     }
 }
 
@@ -276,12 +293,13 @@ impl Solid {
                     args["expected_rev"] = rev.into();
                 }
                 let request = OpRequest::new(1, OP_SOLID_BOUNDARY, 1, args.to_string());
-                let answer = host.read_with_grant(&mut grant, &request)?;
+                let answer = host
+                    .read_with_grant(&mut grant, &request)
+                    .map_err(refused)?;
                 if let Some(refusal) = answer.first_refusal() {
-                    return Err(if refusal.code == "NotASolid" {
-                        "pick a 3D solid: the picked object is not one".into()
-                    } else {
-                        refusal.text()
+                    return Err(match refusal.code.as_str() {
+                        "NotASolid" => "pick a 3D solid: the picked object is not one".into(),
+                        _ => refusal.text(),
                     });
                 }
                 let page: Value = match answer.results.first().map(|r| &r.outcome) {
@@ -302,5 +320,20 @@ impl Solid {
         let edges = pages("edges")?;
         Solid::from_rows(&faces, &edges)
             .ok_or_else(|| "the solid's faces could not be read whole".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The plugin is built with the API of Open CAD Studio 2026.52, which
+    /// refuses the operation the way that version does.
+    #[test]
+    fn an_older_host_is_named_as_the_reason() {
+        let request = OpRequest::new(1, OP_SOLID_BOUNDARY, 1, "{}".to_string());
+        let why = ocs_plugin_api::ops::invoke_builtin(&request).unwrap_err();
+        assert_eq!(refused(why), TOO_OLD);
+        assert_eq!(refused("busy".into()), "busy");
     }
 }

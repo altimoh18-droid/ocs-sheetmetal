@@ -246,6 +246,7 @@ fn the_blank_is_drawn_on_the_cutting_layers() {
         width: 0.0,
         notes: true,
         tangents: true,
+        dims: true,
         sheet: "t 2 mm".into(),
     };
     let drawn = crate::draw::unfolded(&blank, [10.0, 20.0, 0.0], &options);
@@ -255,6 +256,21 @@ fn the_blank_is_drawn_on_the_cutting_layers() {
     assert_eq!(on("BEND_UP"), 2);
     assert_eq!(on("BEND_TANGENT"), 4);
     assert_eq!(on("BEND_NOTES"), 4);
+    // Length, height and a chain of three past the two bend lines.
+    let mut sizes: Vec<f64> = drawn
+        .iter()
+        .filter_map(|e| match e {
+            E::Dimension(d) => Some(d.base().actual_measurement),
+            _ => None,
+        })
+        .collect();
+    assert_eq!((sizes.len(), on("BLANK_DIMS")), (5, 5));
+    sizes.sort_by(f64::total_cmp);
+    assert!(near(
+        sizes[0] + sizes[1] + sizes[2],
+        blank.size[1].min(blank.size[0])
+    ));
+    assert!(near(sizes[4], blank.size[0].max(blank.size[1])));
     assert_eq!(
         drawn.iter().filter(|e| matches!(e, E::Circle(_))).count(),
         2
@@ -385,6 +401,7 @@ fn only_the_blanks_are_written_to_dxf() {
         width: 0.0,
         notes: true,
         tangents: true,
+        dims: true,
         sheet: sheet.into(),
     };
     let channel = unfold(&part("channel_holes"), &steel(), 2.0, false).unwrap();
@@ -428,6 +445,7 @@ fn only_the_blanks_are_written_to_dxf() {
         blank.write(&cut, false).unwrap();
         let text = std::fs::read_to_string(cut).unwrap();
         assert!(text.contains("CUT_OUTER") && !text.contains("BEND_"));
+        assert!(!text.contains("BLANK_DIMS"));
     }
     let names = |chosen: &str, n: usize| -> Vec<String> {
         crate::dxf::paths(chosen, n)

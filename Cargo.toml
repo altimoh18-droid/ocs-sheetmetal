@@ -11,7 +11,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 cavalier_contours = "0.9.0"
-ocs_plugin_api = { git = "https://github.com/HakanSeven12/OpenCADStudio", rev = "12c23d08fa0a16fa3a035bebeb9742218513b16b", features = ["host"] }
+ocs_plugin_api = { git = "https://github.com/HakanSeven12/OpenCADStudio", rev = "a9f1cba740f1cf0665d356f4d4ab710a8258600b", features = ["host"] }
 serde_json = "1"
 
 [profile.dev]

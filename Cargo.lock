@@ -594,7 +594,7 @@ dependencies = [
 [[package]]
 name = "ocs_plugin_api"
 version = "0.2.1"
-source = "git+https://github.com/HakanSeven12/OpenCADStudio?rev=12c23d08fa0a16fa3a035bebeb9742218513b16b#12c23d08fa0a16fa3a035bebeb9742218513b16b"
+source = "git+https://github.com/HakanSeven12/OpenCADStudio?rev=a9f1cba740f1cf0665d356f4d4ab710a8258600b#a9f1cba740f1cf0665d356f4d4ab710a8258600b"
 dependencies = [
  "bincode",
  "cargo-lock",

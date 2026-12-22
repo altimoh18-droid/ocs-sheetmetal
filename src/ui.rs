@@ -495,11 +495,16 @@ pub fn flat_dialog(vertices: &[Vertex], closed: bool, about: &str, s: &Settings)
                 default: s.notes,
             },
             DialogControl::Checkbox {
-                id: "tangents".into(),
-                label: "Bend zone lines".into(),
-                default: s.tangents,
+                id: "dims".into(),
+                label: "Dimensions".into(),
+                default: s.dims,
             },
         ]))
+        .with_row(DialogRow::new(vec![DialogControl::Checkbox {
+            id: "tangents".into(),
+            label: "Bend zone lines".into(),
+            default: s.tangents,
+        }]))
         .with_row(heading("Result"));
     for (id, value) in FLAT_LABELS.iter().zip(flat_results(vertices, closed, s)) {
         dialog = dialog.with_row(label(id, value));
@@ -550,6 +555,7 @@ impl FlatCommand {
         draw::Options {
             width: self.settings.width,
             notes: self.settings.notes,
+            dims: self.settings.dims,
             tangents: self.settings.tangents,
             sheet: format!(
                 "{} ({} dims)",
@@ -780,6 +786,13 @@ impl UnfoldCommand {
                     default: self.settings.notes,
                 },
                 DialogControl::Checkbox {
+                    id: "dims".into(),
+                    label: "Dimensions".into(),
+                    default: self.settings.dims,
+                },
+            ]))
+            .with_row(DialogRow::new(vec![
+                DialogControl::Checkbox {
                     id: "tangents".into(),
                     label: "Bend zone lines".into(),
                     default: self.settings.tangents,
@@ -915,6 +928,7 @@ impl InteractiveCommand for UnfoldCommand {
                 let options = draw::Options {
                     width: 0.0,
                     notes: self.settings.notes,
+                    dims: self.settings.dims,
                     tangents: self.settings.tangents,
                     sheet: format!(
                         "t {} mm, {}, {method}{}",
@@ -1074,11 +1088,16 @@ pub fn settings_dialog(s: &Settings) -> DialogDef {
                 default: s.notes,
             },
             DialogControl::Checkbox {
-                id: "tangents".into(),
-                label: "Bend zone lines".into(),
-                default: s.tangents,
+                id: "dims".into(),
+                label: "Dimensions".into(),
+                default: s.dims,
             },
-        ]));
+        ]))
+        .with_row(DialogRow::new(vec![DialogControl::Checkbox {
+            id: "tangents".into(),
+            label: "Bend zone lines".into(),
+            default: s.tangents,
+        }]));
     with_sheet_extras(dialog, s)
 }
 
@@ -1165,6 +1184,7 @@ mod tests {
                 EntityType::LwPolyline(p) => p.common.layer.as_str(),
                 EntityType::Line(l) => l.common.layer.as_str(),
                 EntityType::Text(t) => t.common.layer.as_str(),
+                EntityType::Dimension(d) => d.base().common.layer.as_str(),
                 _ => "?",
             })
             .collect();
@@ -1177,7 +1197,12 @@ mod tests {
                 "BEND_NOTES",
                 "BEND_NOTES",
                 "BEND_NOTES",
-                "BEND_NOTES"
+                "BEND_NOTES",
+                "BLANK_DIMS",
+                "BLANK_DIMS",
+                "BLANK_DIMS",
+                "BLANK_DIMS",
+                "BLANK_DIMS"
             ]
         );
         let EntityType::LwPolyline(outline) = &entities[0] else {
